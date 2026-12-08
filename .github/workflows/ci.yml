@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    defaults:
+      run:
+        working-directory: mcp_server
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries for OpenCV
+        run: sudo apt-get update && sudo apt-get install -y libgl1 libglib2.0-0
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: mcp_server/uv.lock
+
+      - name: Sync dependencies
+        run: uv sync --frozen --python ${{ matrix.python-version }}
+
+      - name: Run tests
+        run: uv run pytest -q
+
+  firmware-host:
+    name: Firmware host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ArduinoJson 7.2.0
+        run: |
+          mkdir -p /tmp/arduinojson
+          curl -fsSL https://github.com/bblanchon/ArduinoJson/archive/refs/tags/v7.2.0.tar.gz \
+            | tar -xz -C /tmp/arduinojson --strip-components=1
+
+      - name: Build and run firmware host tests
+        run: |
+          g++ -std=c++17 -O2 \
+            -I firmware/src \
+            -I /tmp/arduinojson/src \
+            firmware/test/test_firmware.cpp \
+            firmware/src/hid_abs_mouse.cpp \
+            firmware/src/hid_keyboard.cpp \
+            firmware/src/protocol_handler.cpp \
+            -o /tmp/test_firmware
+          /tmp/test_firmware
+
+      - name: Build firmware stdio simulator
+        run: |
+          g++ -std=c++17 -O2 \
+            -I firmware/src \
+            -I /tmp/arduinojson/src \
+            firmware/test/fw_stdio_sim.cpp \
+            firmware/src/hid_abs_mouse.cpp \
+            firmware/src/hid_keyboard.cpp \
+            firmware/src/protocol_handler.cpp \
+            -o /tmp/fw_stdio_sim
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: mcp_server/uv.lock
+
+      - name: Verify Python ↔ C++ wire compatibility
+        working-directory: mcp_server
+        run: |
+          uv sync --frozen --python 3.12
+          uv run python ../firmware/test/verify_py_cpp_wire.py /tmp/fw_stdio_sim
+
+  platformio:
+    name: PlatformIO firmware build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            firmware/.pio/libdeps
+          key: pio-${{ runner.os }}-${{ hashFiles('firmware/platformio.ini') }}
+          restore-keys: |
+            pio-${{ runner.os }}-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build firmware
+        run: pio run -d firmware

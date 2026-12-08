@@ -1,0 +1,65 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# PlatformIO / ESP32 firmware
+firmware/.pio/
+firmware/.vscode/
+
+# Runtime logs & local env
+*.log
+logs/
+.env
+.env.local
+.env.*
+!.env.example
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.obsidian/
+*.swp
+
+# 测试 / 覆盖率 / 类型检查缓存
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# 本地 Claude 设置
+.claude/settings.local.json
+
+# 编辑器 / 补丁备份
+*~
+*.bak
+*.orig
+*.rej
+*.tmp
+
+# C/C++ 工具链
+compile_commands.json
+.clangd/
+.cache/
+
+# 硬件测试采集帧与报告（本地取证，不入库）
+tools/hwtest/frames/
+tools/hwtest/out/
+tools/hwtest/*.jsonl
+tools/hwtest/report.json
+tools/hwtest/summary.json
+
+# 备份 / 归档
+*.bundle
+*.tar.gz
+*.tgz

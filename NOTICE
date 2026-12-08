@@ -1,0 +1,15 @@
+ai-peripheral-mcp
+Copyright 2026 Gao-MilchstraBe
+
+This product includes software developed by third parties. The list below is
+provided for attribution; refer to each project for the full license text.
+
+- ArduinoJson — Copyright Benoit Blanchon — MIT
+- Arduino-ESP32 core — LGPL-2.1
+- ESP-IDF — Apache-2.0
+- OpenCV — Apache-2.0
+- FastMCP — Apache-2.0
+- MCP Python SDK — MIT
+- pyserial — BSD-3-Clause
+- Pillow — HPND
+- NumPy — BSD-3-Clause
