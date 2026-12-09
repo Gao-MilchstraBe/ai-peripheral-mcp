@@ -64,7 +64,9 @@ from ai_peripheral_mcp.capture.mock_cap import MockCapture
 from ai_peripheral_mcp.capture.opencv_cap import OpenCVCapture
 from ai_peripheral_mcp.config import (
     DEFAULT_LOG_FILE,
+    DEFAULT_TEMPLATES_DIR,
     ENV_LOG_FILE,
+    ENV_TEMPLATES_DIR,
     JPEG_SUBSAMPLING_TO_PILLOW,
     ConfigError,
     Settings,
@@ -85,6 +87,15 @@ from ai_peripheral_mcp.protocol import (
     norm_to_hid,
     validate_hotkey,
 )
+from ai_peripheral_mcp.sequence import (
+    DEFAULT_MAX_FRAME_AGE_S,
+    DEFAULT_WAIT_POLL_MS,
+    DEFAULT_WAIT_TIMEOUT_MS,
+    execute_sequence,
+    parse_wait_spec,
+    run_wait_for_condition,
+    validate_sequence_steps,
+)
 from ai_peripheral_mcp.transport.base import (
     RELEASE_ALL_UNCONFIRMED_HINT,
     SCREENSHOT_CONFIRM_HINT,
@@ -93,11 +104,18 @@ from ai_peripheral_mcp.transport.base import (
 )
 from ai_peripheral_mcp.transport.mock_tx import MockTransport
 from ai_peripheral_mcp.transport.serial_tx import SerialTransport
+from ai_peripheral_mcp.vision import (
+    DEFAULT_AMBIGUITY_MARGIN,
+    DEFAULT_MATCH_THRESHOLD,
+    DEFAULT_PIXEL_DIFF_THRESHOLD,
+    TemplateStore,
+    match_template,
+)
 
 LOGGER_NAME = "ai_peripheral_mcp"
 APP_STATE_DIR_NAME = "ai-peripheral-mcp"
 
-TOOL_NAMES: tuple[str, ...] = (
+CORE_TOOL_NAMES: tuple[str, ...] = (
     "screenshot",
     "mouse_move",
     "mouse_click",
@@ -107,6 +125,13 @@ TOOL_NAMES: tuple[str, ...] = (
     "key_press",
     "device_status",
     "release_all",
+)
+
+TOOL_NAMES: tuple[str, ...] = CORE_TOOL_NAMES + (
+    "capture_template",
+    "locate_template",
+    "wait_for_condition",
+    "run_sequence",
 )
 
 _VALID_CLICK_BUTTONS: frozenset[str] = frozenset({"left", "right", "middle"})
@@ -207,6 +232,31 @@ def _resolve_log_path(log_file: Path, *, explicit_custom: bool = False) -> Path:
     if resolved.exists() and resolved.is_dir():
         raise ConfigError(
             f"{ENV_LOG_FILE} must point to a file rather than an existing directory: "
+            f"{resolved}"
+        )
+    return resolved
+
+
+def _resolve_templates_dir(templates_dir: Path, *, explicit_custom: bool = False) -> Path:
+    """校验并将受控模板根目录解析为绝对路径（默认哨兵锚定到用户状态目录）。"""
+    if not isinstance(templates_dir, Path):
+        raise ConfigError(
+            f"{ENV_TEMPLATES_DIR} must be a pathlib.Path, got {templates_dir!r}"
+        )
+    raw_str = str(templates_dir)
+    if "\x00" in raw_str or not raw_str.strip():
+        raise ConfigError(
+            f"{ENV_TEMPLATES_DIR} must be a valid directory path, got {raw_str!r}"
+        )
+    if not explicit_custom and templates_dir == DEFAULT_TEMPLATES_DIR:
+        candidate = _default_user_state_dir() / templates_dir
+    else:
+        expanded = templates_dir.expanduser()
+        candidate = expanded if expanded.is_absolute() else (Path.cwd() / expanded)
+    resolved = Path(os.path.abspath(candidate))
+    if resolved.exists() and not resolved.is_dir():
+        raise ConfigError(
+            f"{ENV_TEMPLATES_DIR} must point to a directory rather than an existing file: "
             f"{resolved}"
         )
     return resolved
@@ -315,6 +365,31 @@ def _log_operation_event(
             handler.flush()
 
 
+def _redact_logged_params(tool_name: str, params: dict[str, Any]) -> dict[str, Any]:
+    """对输入文本等敏感参数做脱敏摘要，避免明文落盘同时保留既有原子工具参数形态。"""
+    if tool_name == "type_text" and isinstance(params.get("text"), str):
+        redacted = dict(params)
+        redacted["text"] = f"<redacted len={len(params['text'])}>"
+        return redacted
+    if tool_name == "run_sequence" and isinstance(params.get("steps"), list):
+        redacted = dict(params)
+        cleaned_steps: list[Any] = []
+        for step in params["steps"]:
+            if (
+                isinstance(step, dict)
+                and step.get("action") == "type"
+                and isinstance(step.get("text"), str)
+            ):
+                s_copy = dict(step)
+                s_copy["text"] = f"<redacted len={len(step['text'])}>"
+                cleaned_steps.append(s_copy)
+            else:
+                cleaned_steps.append(step)
+        redacted["steps"] = cleaned_steps
+        return redacted
+    return params
+
+
 def _summarize_tool_result(result: ToolResult) -> Any:
     """提取适合落盘的工具结果摘要（避免将整幅 base64 图像写入日志文件）。"""
     if result.structured_content is not None:
@@ -354,7 +429,8 @@ class _OperationLogMiddleware(Middleware):
         started_iso = datetime.now(timezone.utc).isoformat()
         start_perf = time.perf_counter()
         tool_name = context.message.name
-        params = dict(context.message.arguments or {})
+        raw_params = dict(context.message.arguments or {})
+        logged_params = _redact_logged_params(tool_name, raw_params)
 
         try:
             result = await call_next(context)
@@ -381,7 +457,7 @@ class _OperationLogMiddleware(Middleware):
                     "event": "tool_call",
                     "timestamp": started_iso,
                     "tool": tool_name,
-                    "params": params,
+                    "params": logged_params,
                     "duration_ms": duration_ms,
                     "ok": False,
                     "error_code": err_code,
@@ -392,17 +468,34 @@ class _OperationLogMiddleware(Middleware):
             raise
 
         duration_ms = round((time.perf_counter() - start_perf) * 1000.0, 3)
+        structured = (
+            result.structured_content
+            if isinstance(result.structured_content, dict)
+            else None
+        )
+        call_ok = True
+        err_code_val: str | None = None
+        if structured is not None and structured.get("ok") is False:
+            call_ok = False
+            raw_err = structured.get("error_code")
+            if isinstance(raw_err, str):
+                err_code_val = raw_err
+
+        event_payload: dict[str, Any] = {
+            "event": "tool_call",
+            "timestamp": started_iso,
+            "tool": tool_name,
+            "params": logged_params,
+            "duration_ms": duration_ms,
+            "ok": call_ok,
+            "result": _summarize_tool_result(result),
+        }
+        if err_code_val is not None:
+            event_payload["error_code"] = err_code_val
         _log_operation_event(
             logger,
-            {
-                "event": "tool_call",
-                "timestamp": started_iso,
-                "tool": tool_name,
-                "params": params,
-                "duration_ms": duration_ms,
-                "ok": True,
-                "result": _summarize_tool_result(result),
-            },
+            event_payload,
+            level=logging.INFO if call_ok else logging.WARNING,
         )
         return result
 
@@ -487,9 +580,19 @@ def create_server(
     capture: ScreenCapture | None = None,
     transport: HidTransport | None = None,
 ) -> FastMCP:
-    """构建并注册 9 个核心 MCP 工具与启动/退出防卡键生命周期的 FastMCP 实例。"""
+    """构建并注册核心及控制地图 Phase 1 MCP 工具与防卡键生命周期的 FastMCP 实例。"""
     explicit_log_file: Path | None = settings.log_file if settings is not None else None
     resolved_settings = settings if settings is not None else Settings()
+    templates_root = _resolve_templates_dir(
+        resolved_settings.templates_dir,
+        explicit_custom=(resolved_settings.templates_dir != DEFAULT_TEMPLATES_DIR),
+    )
+    template_store = TemplateStore(templates_root)
+
+    # 编排级 HID 执行锁与取消叶锁：防并发工具穿插进序列/定位-点击/拖拽，且支持 release_all 立即打断序列
+    hid_exec_lock = threading.Lock()
+    control_lock = threading.Lock()
+    active_cancel_event: threading.Event | None = None
 
     owns_capture = capture is None
     owns_transport = transport is None
@@ -653,7 +756,8 @@ def create_server(
         """将光标移动到归一化坐标 (x, y)（范围 0..1000，越界自动 clamp）。"""
         hid_x, hid_y = norm_to_hid(x, y)
         _ensure_owned_mock_ready()
-        _send_single_command(active_transport, "move", {"x": hid_x, "y": hid_y})
+        with hid_exec_lock:
+            _send_single_command(active_transport, "move", {"x": hid_x, "y": hid_y})
         return {
             "ok": True,
             "x": _clamp_norm(x),
@@ -682,11 +786,12 @@ def create_server(
             )
         hid_x, hid_y = norm_to_hid(x, y)
         _ensure_owned_mock_ready()
-        _send_single_command(
-            active_transport,
-            "click",
-            {"x": hid_x, "y": hid_y, "btn": button, "clicks": clicks},
-        )
+        with hid_exec_lock:
+            _send_single_command(
+                active_transport,
+                "click",
+                {"x": hid_x, "y": hid_y, "btn": button, "clicks": clicks},
+            )
         return {
             "ok": True,
             "x": _clamp_norm(x),
@@ -734,56 +839,57 @@ def create_server(
 
         _ensure_owned_mock_ready()
         drag_started = False
-        try:
-            resp = active_transport.send_command("move", {"x": hid_x1, "y": hid_y1})
-            _ensure_response_ok(resp, "move")
-
-            drag_started = True
-            resp = active_transport.send_command("mouse_down", {"btn": button})
-            _ensure_response_ok(resp, "mouse_down")
-
-            for step_idx in range(1, steps + 1):
-                ratio = step_idx / steps
-                step_x = round(hid_x1 + (hid_x2 - hid_x1) * ratio)
-                step_y = round(hid_y1 + (hid_y2 - hid_y1) * ratio)
-                resp = active_transport.send_command(
-                    "move", {"x": step_x, "y": step_y}
-                )
+        with hid_exec_lock:
+            try:
+                resp = active_transport.send_command("move", {"x": hid_x1, "y": hid_y1})
                 _ensure_response_ok(resp, "move")
 
-            resp = active_transport.send_command("mouse_up", {"btn": button})
-            _ensure_response_ok(resp, "mouse_up")
-        except TransportError as exc:
-            if not exc.release_all_attempted:
+                drag_started = True
+                resp = active_transport.send_command("mouse_down", {"btn": button})
+                _ensure_response_ok(resp, "mouse_down")
+
+                for step_idx in range(1, steps + 1):
+                    ratio = step_idx / steps
+                    step_x = round(hid_x1 + (hid_x2 - hid_x1) * ratio)
+                    step_y = round(hid_y1 + (hid_y2 - hid_y1) * ratio)
+                    resp = active_transport.send_command(
+                        "move", {"x": step_x, "y": step_y}
+                    )
+                    _ensure_response_ok(resp, "move")
+
+                resp = active_transport.send_command("mouse_up", {"btn": button})
+                _ensure_response_ok(resp, "mouse_up")
+            except TransportError as exc:
+                if not exc.release_all_attempted:
+                    op_logger = _ensure_operation_logger(explicit_log_file)
+                    rel_ok = _best_effort_release_all(
+                        active_transport, op_logger, phase="mouse_drag_error"
+                    )
+                    exc = TransportError(
+                        exc.code,
+                        exc.message,
+                        may_have_taken_effect=exc.may_have_taken_effect or drag_started,
+                        release_all_attempted=True,
+                        release_all_succeeded=rel_ok,
+                    )
+                drag_unmounted_ctx = (
+                    "拖拽中途 OTG 可能已断开，release_all 成功仅确认固件按当时挂载状态完成本地清理及/或释放报告发送，"
+                    "不证明目标机已释放按键或拖拽捕获（失败时也不能据此认定目标机状态）；"
+                    "请先调用 device_status 与 screenshot 确认状态，切勿重发原拖拽，确认重挂载后由操作者或视觉确认并接受点击副作用后显式执行受控点击解卡"
+                    if (drag_started and exc.code == ErrorCode.USB_NOT_MOUNTED)
+                    else None
+                )
+                raise _enrich_transport_error(
+                    exc,
+                    force_screenshot_hint=drag_started or exc.may_have_taken_effect,
+                    extra_context=drag_unmounted_ctx,
+                ) from exc
+            except Exception:
                 op_logger = _ensure_operation_logger(explicit_log_file)
-                rel_ok = _best_effort_release_all(
+                _best_effort_release_all(
                     active_transport, op_logger, phase="mouse_drag_error"
                 )
-                exc = TransportError(
-                    exc.code,
-                    exc.message,
-                    may_have_taken_effect=exc.may_have_taken_effect or drag_started,
-                    release_all_attempted=True,
-                    release_all_succeeded=rel_ok,
-                )
-            drag_unmounted_ctx = (
-                "拖拽中途 OTG 可能已断开，release_all 成功仅确认固件按当时挂载状态完成本地清理及/或释放报告发送，"
-                "不证明目标机已释放按键或拖拽捕获（失败时也不能据此认定目标机状态）；"
-                "请先调用 device_status 与 screenshot 确认状态，切勿重发原拖拽，确认重挂载后由操作者或视觉确认并接受点击副作用后显式执行受控点击解卡"
-                if (drag_started and exc.code == ErrorCode.USB_NOT_MOUNTED)
-                else None
-            )
-            raise _enrich_transport_error(
-                exc,
-                force_screenshot_hint=drag_started or exc.may_have_taken_effect,
-                extra_context=drag_unmounted_ctx,
-            ) from exc
-        except Exception:
-            op_logger = _ensure_operation_logger(explicit_log_file)
-            _best_effort_release_all(
-                active_transport, op_logger, phase="mouse_drag_error"
-            )
-            raise
+                raise
 
         return {
             "ok": True,
@@ -827,22 +933,23 @@ def create_server(
             hid_coords = norm_to_hid(x, y)
 
         _ensure_owned_mock_ready()
-        if hid_coords is not None:
-            _send_single_command(
-                active_transport,
-                "move",
-                {"x": hid_coords[0], "y": hid_coords[1]},
-            )
+        with hid_exec_lock:
+            if hid_coords is not None:
+                _send_single_command(
+                    active_transport,
+                    "move",
+                    {"x": hid_coords[0], "y": hid_coords[1]},
+                )
 
-        try:
-            resp = active_transport.send_command("scroll", {"delta": delta})
-            _ensure_response_ok(resp, "scroll")
-        except TransportError as exc:
-            raise _enrich_transport_error(
-                exc,
-                force_screenshot_hint=(hid_coords is not None)
-                or exc.may_have_taken_effect,
-            ) from exc
+            try:
+                resp = active_transport.send_command("scroll", {"delta": delta})
+                _ensure_response_ok(resp, "scroll")
+            except TransportError as exc:
+                raise _enrich_transport_error(
+                    exc,
+                    force_screenshot_hint=(hid_coords is not None)
+                    or exc.may_have_taken_effect,
+                ) from exc
 
         result: dict[str, Any] = {
             "ok": True,
@@ -864,32 +971,33 @@ def create_server(
 
         sent_chunks = 0
         sent_chars = 0
-        for chunk in chunks:
-            chunk_timeout_s = (
-                resolved_settings.command_timeout_s
-                + len(chunk) * _TYPE_PER_CHAR_TIMEOUT_S
-            )
-            try:
-                resp = active_transport.send_command(
-                    "type",
-                    {"text": chunk},
-                    timeout_s=chunk_timeout_s,
+        with hid_exec_lock:
+            for chunk in chunks:
+                chunk_timeout_s = (
+                    resolved_settings.command_timeout_s
+                    + len(chunk) * _TYPE_PER_CHAR_TIMEOUT_S
                 )
-                _ensure_response_ok(resp, "type")
-            except TransportError as exc:
-                partial_ctx = (
-                    f"已完成前 {sent_chunks}/{len(chunks)} 个分片（{sent_chars}/{len(text)} 字符）"
-                    if sent_chunks > 0
-                    else None
-                )
-                raise _enrich_transport_error(
-                    exc,
-                    force_screenshot_hint=(sent_chunks > 0)
-                    or exc.may_have_taken_effect,
-                    extra_context=partial_ctx,
-                ) from exc
-            sent_chunks += 1
-            sent_chars += len(chunk)
+                try:
+                    resp = active_transport.send_command(
+                        "type",
+                        {"text": chunk},
+                        timeout_s=chunk_timeout_s,
+                    )
+                    _ensure_response_ok(resp, "type")
+                except TransportError as exc:
+                    partial_ctx = (
+                        f"已完成前 {sent_chunks}/{len(chunks)} 个分片（{sent_chars}/{len(text)} 字符）"
+                        if sent_chunks > 0
+                        else None
+                    )
+                    raise _enrich_transport_error(
+                        exc,
+                        force_screenshot_hint=(sent_chunks > 0)
+                        or exc.may_have_taken_effect,
+                        extra_context=partial_ctx,
+                    ) from exc
+                sent_chunks += 1
+                sent_chars += len(chunk)
 
         return {
             "ok": True,
@@ -902,7 +1010,8 @@ def create_server(
         """按下并释放单个键或组合键（最多 6 键，如 ['enter']、['ctrl', 'c']、['meta', 'r']）。"""
         validated_keys = validate_hotkey(keys)
         _ensure_owned_mock_ready()
-        _send_single_command(active_transport, "hotkey", {"keys": validated_keys})
+        with hid_exec_lock:
+            _send_single_command(active_transport, "hotkey", {"keys": validated_keys})
         return {
             "ok": True,
             "keys": validated_keys,
@@ -942,7 +1051,11 @@ def create_server(
     def release_all() -> dict[str, Any]:
         """紧急释放所有键盘与鼠标按键（异常卡键兜底；成功仅确认固件按当时挂载状态完成本地清理及/或释放报告发送，不证明目标机已释放按键或拖拽捕获；失败时也不能据此认定目标机状态）。"""
         _ensure_owned_mock_ready()
-        resp = active_transport.release_all_best_effort()
+        with control_lock:
+            if active_cancel_event is not None:
+                active_cancel_event.set()
+        with hid_exec_lock:
+            resp = active_transport.release_all_best_effort()
         if resp is None or not resp.ok:
             code = (
                 resp.err
@@ -957,6 +1070,266 @@ def create_server(
                 release_all_succeeded=False,
             )
         return {"ok": True}
+
+    def _capture_diagnostic_image(region: list[int] | None = None) -> mcp_types.ImageContent | None:
+        """尽力截取一张诊断截图（抓图失败时返回 None，绝不掩盖原始失败原因）。"""
+        try:
+            captured = active_capture.capture_screenshot(
+                region=cast(tuple[int, int, int, int] | None, region),
+                full_width=resolved_settings.full_screenshot_width,
+                jpeg_quality=resolved_settings.full_screenshot_jpeg_quality,
+                jpeg_subsampling=JPEG_SUBSAMPLING_TO_PILLOW[
+                    resolved_settings.full_screenshot_jpeg_subsampling
+                ],
+            )
+            return mcp_types.ImageContent(
+                type="image",
+                data=base64.b64encode(captured.data).decode("ascii"),
+                mime_type=captured.mime_type,
+            )
+        except Exception:
+            return None
+
+    @mcp.tool()
+    def capture_template(
+        template_id: str,
+        region: list[int],
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """从当前采集原帧无损裁剪 region=[x1,y1,x2,y2] 并保存为受控模板 template_id（自动拦截纯色低方差区域）。"""
+        _ensure_owned_mock_ready()
+        frame_meta = active_capture.get_latest_frame_meta()
+        saved = template_store.save_from_frame(
+            template_id,
+            frame_meta.frame,
+            region,
+            overwrite=overwrite,
+        )
+        return {
+            "ok": True,
+            "template_id": saved.template_id,
+            "size": [saved.width, saved.height],
+            "frame_size": [saved.frame_width, saved.frame_height],
+            "region": list(saved.region),
+            "std": round(saved.std, 3),
+            "frame_meta": {
+                "session_gen": frame_meta.session_gen,
+                "grab_seq": frame_meta.grab_seq,
+                "captured_monotonic": round(frame_meta.captured_monotonic, 6),
+            },
+        }
+
+    @mcp.tool()
+    def locate_template(
+        template_id: str,
+        search_region: list[int] | None = None,
+        threshold: float = DEFAULT_MATCH_THRESHOLD,
+        ambiguity_margin: float = DEFAULT_AMBIGUITY_MARGIN,
+    ) -> dict[str, Any]:
+        """在当前原帧或 search_region 内只读匹配受控模板 template_id，返回 found/not_found/ambiguous 与全局 0..1000 坐标。"""
+        loaded = template_store.load_template(template_id)
+        _ensure_owned_mock_ready()
+        frame_meta = active_capture.get_latest_frame_meta()
+        mres = match_template(
+            frame_meta.frame,
+            loaded.image_bgr,
+            search_region=search_region,
+            threshold=threshold,
+            ambiguity_margin=ambiguity_margin,
+        )
+        return {
+            "ok": mres.status == "found",
+            "status": mres.status,
+            "template_id": loaded.template_id,
+            "score": round(mres.score, 5),
+            "second_best_score": (
+                round(mres.second_best_score, 5)
+                if mres.second_best_score is not None
+                else None
+            ),
+            "center_norm": list(mres.center_norm) if mres.center_norm is not None else None,
+            "center_pixel": list(mres.center_pixel) if mres.center_pixel is not None else None,
+            "bbox_pixel": list(mres.bbox_pixel) if mres.bbox_pixel is not None else None,
+            "frame_size": [mres.frame_width, mres.frame_height],
+            "template_size": [mres.template_width, mres.template_height],
+            "frame_meta": {
+                "session_gen": frame_meta.session_gen,
+                "grab_seq": frame_meta.grab_seq,
+                "captured_monotonic": round(frame_meta.captured_monotonic, 6),
+            },
+        }
+
+    @mcp.tool()
+    def wait_for_condition(
+        mode: str,
+        region: list[int] | None = None,
+        search_region: list[int] | None = None,
+        template_id: str | None = None,
+        timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
+        poll_ms: int = DEFAULT_WAIT_POLL_MS,
+        settle_delay_ms: int = 0,
+        threshold: float = DEFAULT_MATCH_THRESHOLD,
+        ambiguity_margin: float = DEFAULT_AMBIGUITY_MARGIN,
+        pixel_diff_threshold: int = DEFAULT_PIXEL_DIFF_THRESHOLD,
+        min_changed_ratio: float = 0.01,
+        max_changed_ratio: float = 0.005,
+        stable_frames: int = 3,
+        stable_ms: int = 300,
+        require_initial_change: bool = False,
+        include_screenshot_on_failure: bool = False,
+    ) -> Any:
+        """无大模型轮询屏幕条件：screen_stable / region_changed / template_present / template_absent（不持有串口锁，仅计新 grab_seq 帧）。"""
+        if not isinstance(include_screenshot_on_failure, bool):
+            raise ProtocolError(
+                ErrorCode.INVALID_ARG,
+                f"include_screenshot_on_failure must be a bool, got {include_screenshot_on_failure!r}",
+            )
+        spec = parse_wait_spec(
+            {
+                "mode": mode,
+                "region": region,
+                "search_region": search_region,
+                "template_id": template_id,
+                "timeout_ms": timeout_ms,
+                "poll_ms": poll_ms,
+                "settle_delay_ms": settle_delay_ms,
+                "threshold": threshold,
+                "ambiguity_margin": ambiguity_margin,
+                "pixel_diff_threshold": pixel_diff_threshold,
+                "min_changed_ratio": min_changed_ratio,
+                "max_changed_ratio": max_changed_ratio,
+                "stable_frames": stable_frames,
+                "stable_ms": stable_ms,
+                "require_initial_change": require_initial_change,
+            },
+            template_store=template_store,
+        )
+        _ensure_owned_mock_ready()
+        wres = run_wait_for_condition(active_capture, spec)
+        payload = wres.to_public_dict()
+        if not wres.ok and include_screenshot_on_failure:
+            diag_img = _capture_diagnostic_image(
+                list(spec.region) if spec.region is not None else None
+            )
+            if diag_img is not None:
+                return ToolResult(
+                    content=[
+                        mcp_types.TextContent(
+                            type="text",
+                            text=json.dumps(payload, ensure_ascii=False),
+                        ),
+                        diag_img,
+                    ],
+                    structured_content=payload,
+                )
+        return payload
+
+    @mcp.tool()
+    def run_sequence(
+        steps: list[dict[str, Any]],
+        max_duration_s: float | None = None,
+        expected_resolution: list[int] | None = None,
+        max_frame_age_s: float = DEFAULT_MAX_FRAME_AGE_S,
+        include_screenshot_on_failure: bool = True,
+    ) -> Any:
+        """在编排级 HID 锁内执行有界线性微宏（严格坐标 0..1000、单调截止时间、失败即停且绝不重发）。"""
+        if not isinstance(include_screenshot_on_failure, bool):
+            raise ProtocolError(
+                ErrorCode.INVALID_ARG,
+                f"include_screenshot_on_failure must be a bool, got {include_screenshot_on_failure!r}",
+            )
+        effective_max_duration = resolved_settings.max_sequence_duration_s
+        if max_duration_s is not None:
+            if (
+                isinstance(max_duration_s, bool)
+                or not isinstance(max_duration_s, (int, float))
+                or not math.isfinite(max_duration_s)
+                or max_duration_s <= 0.0
+            ):
+                raise ProtocolError(
+                    ErrorCode.INVALID_ARG,
+                    f"max_duration_s must be a finite positive number, got {max_duration_s!r}",
+                )
+            effective_max_duration = min(
+                float(max_duration_s), resolved_settings.max_sequence_duration_s
+            )
+
+        if (
+            isinstance(max_frame_age_s, bool)
+            or not isinstance(max_frame_age_s, (int, float))
+            or not math.isfinite(max_frame_age_s)
+            or max_frame_age_s <= 0.0
+        ):
+            raise ProtocolError(
+                ErrorCode.INVALID_ARG,
+                f"max_frame_age_s must be a finite positive number, got {max_frame_age_s!r}",
+            )
+
+        parsed_res: tuple[int, int] | None = None
+        if expected_resolution is not None:
+            if (
+                not isinstance(expected_resolution, list)
+                or len(expected_resolution) != 2
+                or not _is_strict_int(expected_resolution[0])
+                or not _is_strict_int(expected_resolution[1])
+                or expected_resolution[0] <= 0
+                or expected_resolution[1] <= 0
+            ):
+                raise ProtocolError(
+                    ErrorCode.INVALID_ARG,
+                    f"expected_resolution must be [width, height] of positive integers, got {expected_resolution!r}",
+                )
+            parsed_res = (expected_resolution[0], expected_resolution[1])
+
+        validated_steps = validate_sequence_steps(
+            steps,
+            template_store=template_store,
+            max_steps=resolved_settings.max_sequence_steps,
+        )
+        _ensure_owned_mock_ready()
+
+        t_queued = time.monotonic()
+        cancel_event = threading.Event()
+        op_logger = _ensure_operation_logger(explicit_log_file)
+        with hid_exec_lock:
+            nonlocal active_cancel_event
+            with control_lock:
+                active_cancel_event = cancel_event
+            try:
+                outcome = execute_sequence(
+                    validated_steps,
+                    capture=active_capture,
+                    transport=active_transport,
+                    command_timeout_s=resolved_settings.command_timeout_s,
+                    max_duration_s=effective_max_duration,
+                    expected_resolution=parsed_res,
+                    max_frame_age_s=float(max_frame_age_s),
+                    stop_event=cancel_event,
+                    release_all_fn=lambda: _best_effort_release_all(
+                        active_transport, op_logger, phase="run_sequence_error"
+                    ),
+                    started_monotonic=t_queued,
+                )
+            finally:
+                with control_lock:
+                    if active_cancel_event is cancel_event:
+                        active_cancel_event = None
+
+        payload = outcome.to_public_dict()
+        if not outcome.ok and include_screenshot_on_failure:
+            diag_img = _capture_diagnostic_image(None)
+            if diag_img is not None:
+                return ToolResult(
+                    content=[
+                        mcp_types.TextContent(
+                            type="text",
+                            text=json.dumps(payload, ensure_ascii=False),
+                        ),
+                        diag_img,
+                    ],
+                    structured_content=payload,
+                )
+        return payload
 
     return mcp
 

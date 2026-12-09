@@ -39,7 +39,7 @@ from typing import Any, Protocol, runtime_checkable
 import cv2
 import numpy as np
 
-from .base import CaptureStatus, ScreenCapture
+from .base import CapturedFrame, CaptureStatus, ScreenCapture
 
 DEFAULT_CAPTURE_IO_TIMEOUT_S = 1.0
 DEFAULT_CAPTURE_CLOSE_TIMEOUT_S = 0.5
@@ -306,6 +306,7 @@ class OpenCVCapture(ScreenCapture):
         self._started = False
         self._closed = False
         self._healthy = False
+        self._session_gen = 0
         self._grab_count = 0
         self._frame_width: int | None = None
         self._frame_height: int | None = None
@@ -573,6 +574,7 @@ class OpenCVCapture(ScreenCapture):
                 self._started = True
                 self._closed = False
                 self._healthy = True
+                self._session_gen += 1
                 self._grab_count = 1
                 self._frame_width = init_w
                 self._frame_height = init_h
@@ -781,6 +783,10 @@ class OpenCVCapture(ScreenCapture):
 
     def get_latest_frame(self) -> Any:
         """在有界超时互斥锁保护下调用 ``cap.retrieve()`` 解码并返回当前实际输出的未缩放最新原帧。"""
+        return self.get_latest_frame_meta().frame
+
+    def get_latest_frame_meta(self) -> CapturedFrame:
+        """在有界超时互斥锁保护下调用 ``cap.retrieve()`` 解码最新原帧并返回会话代次与 grab 序号。"""
         with self._state_lock:
             if not self._started or self._session is None:
                 raise RuntimeError(
@@ -904,11 +910,19 @@ class OpenCVCapture(ScreenCapture):
                         f"UVC device {self._device_index} returned non-positive dimensions {width}x{height}"
                     )
                 frame_copy = frame.copy()
+                captured_monotonic = time.monotonic()
                 with self._state_lock:
                     if self._session is session:
                         self._frame_width = width
                         self._frame_height = height
-                return frame_copy
+                    session_gen = self._session_gen
+                    grab_seq = self._grab_count
+                return CapturedFrame(
+                    frame=frame_copy,
+                    session_gen=session_gen,
+                    grab_seq=grab_seq,
+                    captured_monotonic=captured_monotonic,
+                )
 
             width_hint: int | None = None
             height_hint: int | None = None
@@ -924,11 +938,18 @@ class OpenCVCapture(ScreenCapture):
                 ):
                     width_hint, height_hint = size[0], size[1]
             copied = frame.copy() if hasattr(frame, "copy") else frame
-            if width_hint is not None and height_hint is not None:
-                with self._state_lock:
-                    if self._session is session:
-                        self._frame_width = width_hint
-                        self._frame_height = height_hint
-            return copied
+            captured_monotonic = time.monotonic()
+            with self._state_lock:
+                if self._session is session and width_hint is not None and height_hint is not None:
+                    self._frame_width = width_hint
+                    self._frame_height = height_hint
+                session_gen = self._session_gen
+                grab_seq = self._grab_count
+            return CapturedFrame(
+                frame=copied,
+                session_gen=session_gen,
+                grab_seq=grab_seq,
+                captured_monotonic=captured_monotonic,
+            )
         finally:
             session.io_lock.release()

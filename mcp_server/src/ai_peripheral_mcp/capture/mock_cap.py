@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
@@ -23,7 +24,7 @@ from ai_peripheral_mcp.protocol import (
     norm_to_pixel,
 )
 
-from .base import CaptureStatus, ScreenCapture
+from .base import CapturedFrame, CaptureStatus, ScreenCapture
 
 DEFAULT_MOCK_SIZE: tuple[int, int] = (1920, 1080)
 VALID_POINTER_ACTIONS: frozenset[str] = frozenset(
@@ -173,6 +174,8 @@ class MockCapture(ScreenCapture):
         self._annotations: list[PointerAnnotation] = []
         self._pressed_buttons: set[str] = set()
         self._last_hid_pos: tuple[int, int] | None = None
+        self._session_gen = 0
+        self._grab_seq = 0
 
     @staticmethod
     def hid_to_pixel(
@@ -219,6 +222,8 @@ class MockCapture(ScreenCapture):
             self._annotations.clear()
             self._pressed_buttons.clear()
             self._last_hid_pos = None
+            self._session_gen += 1
+            self._grab_seq = 1
 
     def close(self) -> None:
         """清理底图与标注内存资源。"""
@@ -229,6 +234,8 @@ class MockCapture(ScreenCapture):
             self._annotations.clear()
             self._pressed_buttons.clear()
             self._last_hid_pos = None
+            self._session_gen += 1
+            self._grab_seq = 1
 
     def status(self) -> CaptureStatus:
         """返回 Mock 采集状态与当前底图实际分辨率。"""
@@ -260,6 +267,7 @@ class MockCapture(ScreenCapture):
         """清除模拟鼠标按下状态（供 release_all 或断开连接调用，保留已有历史标注）。"""
         with self._lock:
             self._pressed_buttons.clear()
+            self._grab_seq += 1
 
     def record_pointer_action(
         self,
@@ -333,17 +341,29 @@ class MockCapture(ScreenCapture):
                 )
             )
             self._last_hid_pos = (hid_x, hid_y)
+            self._grab_seq += 1
 
     def get_latest_frame(self) -> Image.Image:
         """在底图副本上渲染已记录的拖拽轨迹、准星、红点与序号并返回。"""
+        return self.get_latest_frame_meta().frame
+
+    def get_latest_frame_meta(self) -> CapturedFrame:
+        """渲染当前 Mock 画面并附带会话代次、帧序号与单调时间戳。"""
         with self._lock:
             if not self._started or self._base_image is None:
                 raise RuntimeError("MockCapture is not started; call start() first")
             canvas = self._base_image.copy()
             annotations = list(self._annotations)
+            session_gen = self._session_gen
+            grab_seq = self._grab_seq
 
         if not annotations:
-            return canvas
+            return CapturedFrame(
+                frame=canvas,
+                session_gen=session_gen,
+                grab_seq=grab_seq,
+                captured_monotonic=time.monotonic(),
+            )
 
         width, height = canvas.size
         draw = ImageDraw.Draw(canvas)
@@ -437,4 +457,9 @@ class MockCapture(ScreenCapture):
             px, py = self.hid_to_pixel(ann.hid_x, ann.hid_y, width, height)
             canvas.putpixel((px, py), MARKER_RED)
 
-        return canvas
+        return CapturedFrame(
+            frame=canvas,
+            session_gen=session_gen,
+            grab_seq=grab_seq,
+            captured_monotonic=time.monotonic(),
+        )

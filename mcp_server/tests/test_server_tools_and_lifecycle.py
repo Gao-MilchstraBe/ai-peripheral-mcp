@@ -729,7 +729,7 @@ def test_cli_stdio_startup_invocation_and_clean_shutdown(tmp_path: Path) -> None
         _send_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         list_resp = _recv_rpc()
         listed_names = [t["name"] for t in list_resp["result"]["tools"]]
-        assert set(listed_names) == set(TOOL_NAMES) and len(listed_names) == 9
+        assert set(listed_names) == set(TOOL_NAMES) and len(listed_names) == len(TOOL_NAMES)
 
         _send_rpc(
             {

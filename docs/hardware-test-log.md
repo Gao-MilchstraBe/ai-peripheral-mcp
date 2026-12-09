@@ -404,3 +404,57 @@
 - 看门狗时限：本表 HoldWatchdog 10s、续期规则、按键脉宽、释放卡住升级 5s。
 - TWDT / IWDT 复位与 USB 重枚举：本表 TWDT 5s、128 字耗时、Core1 Idle + `flush`、复位重枚举耗时。
 - 采集卡实际输出分辨率：本表分辨率与 UVC 丢信行为；清晰度阈值在第 8 阶段另行确认。
+
+---
+
+## v0.2 Phase 1 控制地图与 Arch Linux 目标机补测（2026-12-09）
+
+> **本轮范围**：Linux 控制机 + **Arch Linux 目标机**（`Linux 7.3.6-arch1-1`、KDE Plasma 6 / `kwin_wayland` + `fcitx5` 未激活直出、`1920×1080` HDMI-A-1 镜像复制 `eDP-1` 125% 缩放）。  
+> **硬件链路**：串口 `/dev/serial/by-id/usb-1a86_USB_Single_Serial_5D4F054045-if00`（→ `/dev/ttyACM0`，固件 `0.1.0`）；采集卡 `USB3 Video` `/dev/video4`（`MJPG 1920×1080`）。  
+> **口径**：全部通过 `PERIPHERAL_MODE=real` 真实 `ai-peripheral-mcp` stdio 会话实测记录，不混入未测项或猜测。
+
+### A. 阶段 1：只读首检与目标机环境确认
+
+1. **设备占用与目标机环境**：控制机确认 `/dev/ttyACM0` 与 `/dev/video4` 无其他进程占用；目标机关闭自动锁屏（`kscreenlockerrc`: `Autolock=false`, `LockOnResume=false`）与息屏/自动挂起（`powerdevilrc`: `AutoSuspendAction=0`, `DimDisplayIdleTimeoutSec=-1`, `TurnOffDisplayWhenIdle=false`）。目标机内核 `/proc/bus/input/devices` 正常枚举两路 HID 设备：键盘（`event6 kbd`）与绝对指针（`event8 mouse0`，`ABS=3`、`REL=900`）。
+2. **只读服务首检**：`device_status` 返回 `ready=true`、`transport.connected=true`、`transport.usb_mounted=true`、`fw_version="0.1.0"`、`uptime_ms=1666687`、`capture.ready=true`、`frame_width=1920`、`frame_height=1080`、`detail="device=4, resolution=1920x1080, fourcc_config=MJPG fourcc_readback=MJPG, grabs=6"`；全屏 `screenshot` 返回 `source=1920x1080 | output=1920x1080 (image/jpeg)`（217,597 B），桌面画面清晰、非黑屏、无陈旧帧。启停日志 `release_all_best_effort`（`startup`/`shutdown`）均 `ok=true`。
+
+### B. 阶段 2：Arch Linux（KDE Wayland）基础 HID 通路与落点精度复核
+
+1. **13 点绝对指针落点标定**（复刻 `stage8_pages_gen.py` + `stage8_driver.py calib` 在 Chrome `--ozone-platform=wayland --kiosk` 下实测，9 网格点 + 4 个 `0.5%` 内缩角点）：
+   - 在 `region` 原帧无损 PNG 上按 `region_to_pixel_box` 实测光标尖端（Breeze Dark 黑色指针白边）vs 下达预期坐标：**9 网格点误差 ≤ 0.9 px**（x 差 `+0.1..+0.9 px`，y 差 `-0.9..0.0 px`），vs 红十字臂中心误差 `≤ 0.5 px`；4 角点 `(5,5)/(995,5)/(5,995)/(995,995)` 均可达且无边缘卡死，误差 `≤ 1.4 px`（`y=-1.4..+0.4 px`）。全部满足 **≤ 4 px** 判据。
+   - 注：`tools/hwtest/stage8_analyze.py` 原光标/红十字启发式针对 Windows 白色实心光标编写，在 KDE Breeze Dark 黑体白边光标下会将白边像素与红十字横臂混淆（故改用排除遮挡区红臂均值与白边顶像素复核，结果以原帧 PNG 像素读数为准）。
+2. **基础 HID 交互实测**（本地测试页 `phase23.html`）：
+   - `mouse_click` 命中 `[SUBMIT ORDER]` 生效（`client_xy=(122, 159)`、`modifiers_stuck=false`）。
+   - `type_text` 混合可打印 ASCII（`"Arch-01!@# []{}/?~+=*_"`，22 字符）与 `"XYZ_987-ok"` 逐字准确无漏字/乱码；含中文 `"中文test"` 被 `ProtocolError`（`Unsupported character '中' (U+4E2D)`）在校验层拒绝且不发键。
+   - `key_press`（`enter`、`ctrl+a`、`backspace`、`shift+a`）、`mouse_drag`（框选覆盖输入框文本）与 `mouse_scroll`（`delta=-5` 再 `+2` 后 `scrollTop=274, wheel_events=2, last_deltaY=-240`）全部准确生效；`shift+a` 后 `type_text("bc")` 保持小写，无粘键；`release_all` 返回 `ok=true`。
+3. **Linux / Wayland 与 Windows 的实测差异与边界**：
+   - **Wayland 复制输出下的逻辑缩放**：目标机 `HDMI-A-1` 设为 `Scale=1`（1920×1080）但开启 `replication source:2` 复制 `eDP-1`（`Scale=1.25`）。Wayland 客户端（Chrome）实际拿到逻辑视口 **`1536×864`、`devicePixelRatio=1.25`**（固定 `1920px` 宽页面会溢出 `384px`，需响应式布局）；而 USB HID 绝对坐标 `0..1000 → 0..32767` 经 `kwin_wayland` 仍直接准确映射到 1920×1080 采集面（≤ 1.4 px），再次印证不可混用逻辑像素与采集物理像素。
+   - **`click` 后 0ms 紧跟 `move` 的竞态丢点击**：在 Chrome Wayland 上实测，固件 `click` 发送抬起报告后立即回执 `ok`（未等主机 USB 轮询完成），若紧接着在 `0ms` 间隔内下发 `move` 移出按钮（如 `run_sequence` 紧邻 `click` 后放 `move`），**5/5 次未触发 DOM `onclick`**（`0/5` 命中）；在 `click` 与 `move` 间留 **`≥ 30ms`**（实测 `30ms` 与 `60ms` 均 **5/5** 命中）或绑定 `verify` 后即可稳定触发。
+
+### C. 阶段 3：Phase 1 控制地图新能力真机压测与参数校准
+
+在可重复本地测试页 `phase23.html`（固定静态画面，无闲置动画）上经 `ai-peripheral-mcp` 实测：
+
+1. **采集管线延时标定**（10 轮交替点击 `[SUBMIT ORDER]`/`[RESET ALL]`，以 `run_sequence` `verify={"mode":"region_changed","settle_delay_ms":0,"poll_ms":10,"min_changed_ratio":0.02}` 测量从 `click` 回执到 `OpenCVCapture` 拿到变化帧耗时）：
+   - **10/10 轮稳定捕获变化**（`changed_ratio=0.88233`，每轮 `samples=4`），耗时 **`min=130.1 ms`、`median=137.2 ms`、`mean=136.0 ms`、`max=144.1 ms`**。
+   - `screen_stable`（`stable_frames=2, stable_ms=60, poll_ms=15`）在 `settle_delay_ms=100 / 150 / 180 ms` 各 3 轮均未提前误判；但原默认 `DEFAULT_VERIFY_SETTLE_MS=100` 低于 `130.1–144.1 ms` 实测采集延迟（首轮唤醒必读到动作前旧帧），**已校准调高至 `150 ms`**。
+2. **模板裁剪与匹配稳定性**：
+   - `capture_template` 裁剪 6 个控件（`btn_submit` 212×58 `std=47.798`、`btn_reset` 175×58 `std=46.158`、`btn_async` 199×57 `std=45.892`、`btn_open_dialog` 201×57 `std=46.672`、`btn_dup` 276×57 `std=42.904`、`modal_ok` 203×59 `std=45.413`）。
+   - `locate_template` 在真实 UVC MJPG 下对 3 个唯一控件各连续匹配 10 次：**30/30 `found`**，`score=1.00000`、`second_best_score ≤ 0.74474`（主次峰边距 ≥ `0.255`）。
+   - 重复按钮 `btn_dup` 全屏匹配准确判为 **`ambiguous`**（`score=1.0000`、`second_best_score=0.95240`、差值 `0.0476 < DEFAULT_AMBIGUITY_MARGIN 0.05`）；限定左右 `search_region` 后均准确返回 `found`（`[95,302]` `score=1.0`、`[246,302]` `score=0.9524`）。
+   - 悬停遮挡与 `park_cursor` 扫描：指针停在 `btn_submit` 上（触发 CSS `:hover` 变色 + 光标遮挡）时，直接 `locate_template` 分数从 `1.0` 降至 **`0.87846`**；使用 `locate_and_click` + `park_cursor=[950,950]` 扫描 `park_settle_ms`（每档 5 轮）：**`0 / 20 / 30 / 40 ms` 全部（20/20）读到悬停旧帧（`0.87846`）**，**`60 / 80 / 100 / 120 / 180 ms` 全部（25/25）恢复干净未悬停帧（`1.00000`）**。原默认 `DEFAULT_PARK_SETTLE_MS=60` 紧贴 `40..60 ms` 跳变沿，**已校准调高至 `80 ms`**。
+   - `vision.py` 默认阈值（`DEFAULT_MATCH_THRESHOLD=0.85`、`DEFAULT_AMBIGUITY_MARGIN=0.05`、`DEFAULT_PIXEL_DIFF_THRESHOLD=12`）与实测区分度吻合（静态 MJPG 帧差 `changed_ratio=0.0`、缺失模板 `0.714–0.745`、命中 `0.952–1.000`），保持不变。
+3. **`wait_for_condition` 与 `run_sequence` 端到端闭环与对比**：
+   - **9 步闭环序列**（`locate_and_click(btn_open_dialog, verify=template_present modal_ok)` → `locate_and_click(modal_ok, verify=template_absent)` → `locate_and_click(btn_async, verify=region_changed)` → `wait_for_condition(screen_stable, require_initial_change=True)` 等待 400ms 异步完成并稳定 → `click` 输入框 → `key_press(ctrl+a)` → `type` → `key_press(enter, verify=region_changed)` → `move`）：**3/3 轮全通**，端到端耗时 **`2702.14 / 2735.48 / 2770.88 ms`**（单次 MCP 调用、**0 字节图像回传**、0 次大模型视觉往返）。
+   - **传统逐帧 `screenshot` 对照**（同 8 项业务动作拆分为 14 次单步 MCP 调用 + 5 张全屏 1920×1080 JPEG 截图）：仅传输层与固定 sleep 耗时 **`1761.16–1776.16 ms`**、传输图像 **`933,476–933,658 B`**（另加实际场景下 5 次 VLM 识图推理往返延迟与约 5 倍视觉 token 开销，且固定 sleep 不具备 `screen_stable`/`template_present` 条件自适应等待）。
+   - **安全与故障诊断实测**：越界坐标 `(1001, 500)` 在预校验阶段以 `INVALID_ARG` 拒绝（0 步执行）；序列中段第 2 步目标模板 `modal_ok` 缺失时立即中止，返回 `ok=false`、`status="verify_failed"`、`error_code="TEMPLATE_NOT_FOUND"`、`completed_steps=1`、`failed_step_index=1`、`may_have_taken_effect=false`，附带 `163,656 B` 现场诊断图；日志核对 `type_text` 与 `run_sequence` 内嵌 `type` 文本已脱敏为 `<redacted len=...>`，`ok=false` 记为 `WARNING`，服务退出前 `release_all_best_effort`（`shutdown`）返回 `ok=true` 且目标机无粘键。
+
+### D. Phase 1 参数校准回写表
+
+| 参数 | 位置 | 原值 | 实测依据（2026-12-09） | 校准后 |
+| :--- | :--- | :--- | :--- | :--- |
+| `DEFAULT_VERIFY_SETTLE_MS` | `mcp_server/src/ai_peripheral_mcp/sequence.py` | `100` | `click` 回执至 UVC 变更帧实测 `130.1–144.1 ms`（均值 `136.0 ms`） | **`150`** |
+| `DEFAULT_PARK_SETTLE_MS` | `mcp_server/src/ai_peripheral_mcp/sequence.py` | `60` | `park_settle_ms` `0–40 ms` 20/20 读到 `:hover` 旧帧（`0.87846`），`60 ms+` 25/25 恢复（`1.0`） | **`80`** |
+| `DEFAULT_MATCH_THRESHOLD` | `mcp_server/src/ai_peripheral_mcp/vision.py` | `0.85` | 有效命中 `0.9524–1.0000`，缺失控件 `≤ 0.7447` | `0.85`（维持） |
+| `DEFAULT_AMBIGUITY_MARGIN` | `mcp_server/src/ai_peripheral_mcp/vision.py` | `0.05` | 重复按钮主次峰 `1.0000` vs `0.9524`（差 `0.0476 < 0.05`）准确拦截 | `0.05`（维持） |
+| `DEFAULT_PIXEL_DIFF_THRESHOLD` | `mcp_server/src/ai_peripheral_mcp/vision.py` | `12` | MJPG 静态帧差 `0.0`，UI 状态切换 `changed_ratio=0.87–0.88` | `12`（维持） |

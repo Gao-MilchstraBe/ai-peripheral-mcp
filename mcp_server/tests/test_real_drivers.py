@@ -59,7 +59,7 @@ from ai_peripheral_mcp.protocol import (
     norm_to_pixel,
     region_to_pixel_box,
 )
-from ai_peripheral_mcp.server import LOGGER_NAME, TOOL_NAMES, create_server
+from ai_peripheral_mcp.server import CORE_TOOL_NAMES, LOGGER_NAME, TOOL_NAMES, create_server
 from ai_peripheral_mcp.transport.base import (
     RELEASE_ALL_UNCONFIRMED_HINT,
     SCREENSHOT_CONFIRM_HINT,
@@ -1511,7 +1511,7 @@ def test_real_mode_mcp_server_all_nine_tools_and_mock_default_unbroken(
             assert rel == {"ok": True}
 
     asyncio.run(_run_real_e2e())
-    assert invoked_tools == set(TOOL_NAMES)
+    assert invoked_tools == set(CORE_TOOL_NAMES)
 
     assert len(serial_spies) == 1
     assert capture_init_args == [(2, 1920, 1080, "MJPG")]
