@@ -2,7 +2,7 @@
 
 from ai_peripheral_mcp import __version__
 from ai_peripheral_mcp.protocol import ErrorCode, VALID_KEYS
-from ai_peripheral_mcp.server import TOOL_NAMES, create_server
+from ai_peripheral_mcp.server import CORE_TOOL_NAMES, TOOL_NAMES, create_server
 
 
 def test_package_version() -> None:
@@ -14,7 +14,8 @@ def test_protocol_constants_defined() -> None:
     assert {"ctrl", "shift", "alt", "meta", "enter", "f12", "a", "0"} <= VALID_KEYS
 
 
-def test_server_registers_nine_tools() -> None:
+def test_server_registers_tools() -> None:
     server = create_server()
     assert server is not None
-    assert len(TOOL_NAMES) == 9
+    assert len(CORE_TOOL_NAMES) == 9
+    assert len(TOOL_NAMES) == 13

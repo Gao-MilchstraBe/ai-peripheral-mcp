@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import io
+import time
 from typing import Any
 
 import cv2
@@ -28,15 +29,17 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _frame_to_rgb_image(frame: Any) -> Image.Image:
-    """将后端返回的原始帧（PIL.Image 或 OpenCV BGR/BGRA/GRAY ndarray）统一转为 RGB PIL.Image。"""
+def frame_to_bgr_array(frame: Any) -> np.ndarray:
+    """将后端返回的原始帧（PIL.Image 或 OpenCV BGR/BGRA/GRAY ndarray）统一转为 uint8 BGR ndarray。"""
     if isinstance(frame, Image.Image):
         width, height = frame.size
         if width <= 0 or height <= 0:
             raise RuntimeError(
                 f"Capture backend returned empty PIL image with size={frame.size!r}"
             )
-        return frame.convert("RGB") if frame.mode != "RGB" else frame.copy()
+        rgb = frame.convert("RGB") if frame.mode != "RGB" else frame
+        rgb_array = np.asarray(rgb, dtype=np.uint8)
+        return np.ascontiguousarray(cv2.cvtColor(rgb_array, cv2.COLOR_RGB2BGR))
 
     if isinstance(frame, np.ndarray):
         if frame.size == 0 or frame.ndim not in (2, 3):
@@ -54,20 +57,43 @@ def _frame_to_rgb_image(frame: Any) -> Image.Image:
             )
         contig = np.ascontiguousarray(frame)
         if contig.ndim == 2:
-            rgb_array = cv2.cvtColor(contig, cv2.COLOR_GRAY2RGB)
-        elif contig.shape[2] == 3:
-            rgb_array = cv2.cvtColor(contig, cv2.COLOR_BGR2RGB)
-        elif contig.shape[2] == 4:
-            rgb_array = cv2.cvtColor(contig, cv2.COLOR_BGRA2RGB)
-        else:
-            raise RuntimeError(
-                f"Unsupported ndarray channel count in capture frame: {contig.shape[2]}"
-            )
-        return Image.fromarray(rgb_array, mode="RGB")
+            return np.ascontiguousarray(cv2.cvtColor(contig, cv2.COLOR_GRAY2BGR))
+        if contig.shape[2] == 3:
+            return contig.copy()
+        if contig.shape[2] == 4:
+            return np.ascontiguousarray(cv2.cvtColor(contig, cv2.COLOR_BGRA2BGR))
+        raise RuntimeError(
+            f"Unsupported ndarray channel count in capture frame: {contig.shape[2]}"
+        )
 
     raise RuntimeError(
         f"Capture backend returned unsupported frame type: {type(frame).__name__}"
     )
+
+
+def _frame_to_rgb_image(frame: Any) -> Image.Image:
+    """将后端返回的原始帧（PIL.Image 或 OpenCV BGR/BGRA/GRAY ndarray）统一转为 RGB PIL.Image。"""
+    if isinstance(frame, Image.Image):
+        width, height = frame.size
+        if width <= 0 or height <= 0:
+            raise RuntimeError(
+                f"Capture backend returned empty PIL image with size={frame.size!r}"
+            )
+        return frame.convert("RGB") if frame.mode != "RGB" else frame.copy()
+
+    bgr_array = frame_to_bgr_array(frame)
+    rgb_array = cv2.cvtColor(bgr_array, cv2.COLOR_BGR2RGB)
+    return Image.fromarray(rgb_array, mode="RGB")
+
+
+@dataclass(frozen=True)
+class CapturedFrame:
+    """原始采集帧及其会话/抓帧新鲜度元数据。"""
+
+    frame: Any
+    session_gen: int
+    grab_seq: int
+    captured_monotonic: float
 
 
 @dataclass(frozen=True)
@@ -113,6 +139,15 @@ class ScreenCapture(ABC):
     @abstractmethod
     def get_latest_frame(self) -> Any:
         """获取当前最新一帧原始图像（如 BGR ndarray 或 PIL.Image）。"""
+
+    def get_latest_frame_meta(self) -> CapturedFrame:
+        """获取当前最新一帧及会话代次/抓帧序号/单调时间戳（子类应重写以提供真实 grab_seq）。"""
+        return CapturedFrame(
+            frame=self.get_latest_frame(),
+            session_gen=0,
+            grab_seq=0,
+            captured_monotonic=time.monotonic(),
+        )
 
     def capture_screenshot(
         self,

@@ -40,6 +40,11 @@ DEFAULT_FULL_SCREENSHOT_JPEG_SUBSAMPLING: JpegSubsampling = "420"
 # macOS: ~/Library/Application Support/ai-peripheral-mcp/logs/ai_peripheral_mcp.log；
 # Windows: %LOCALAPPDATA%\ai-peripheral-mcp\logs\ai_peripheral_mcp.log。
 DEFAULT_LOG_FILE = Path("logs/ai_peripheral_mcp.log")
+DEFAULT_TEMPLATES_DIR = Path("templates")
+DEFAULT_MAX_SEQUENCE_STEPS = 20
+HARD_MAX_SEQUENCE_STEPS = 100
+DEFAULT_MAX_SEQUENCE_DURATION_S = 20.0
+HARD_MAX_SEQUENCE_DURATION_S = 60.0
 
 # 环境变量名常量
 ENV_MODE = "PERIPHERAL_MODE"
@@ -56,6 +61,9 @@ ENV_FULL_SCREENSHOT_JPEG_QUALITY = "PERIPHERAL_FULL_SCREENSHOT_JPEG_QUALITY"
 ENV_FULL_SCREENSHOT_JPEG_SUBSAMPLING = "PERIPHERAL_FULL_SCREENSHOT_JPEG_SUBSAMPLING"
 ENV_MOCK_IMAGE = "PERIPHERAL_MOCK_IMAGE"
 ENV_LOG_FILE = "PERIPHERAL_LOG_FILE"
+ENV_TEMPLATES_DIR = "PERIPHERAL_TEMPLATES_DIR"
+ENV_MAX_SEQUENCE_STEPS = "PERIPHERAL_MAX_SEQUENCE_STEPS"
+ENV_MAX_SEQUENCE_DURATION_S = "PERIPHERAL_MAX_SEQUENCE_DURATION_S"
 
 _ASCII_UPPER_ALNUM: frozenset[str] = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 
@@ -91,6 +99,15 @@ def _validate_file_path(
         raise ConfigError(
             f"{field_name} must be a valid file path, got {display!r}"
         )
+
+
+def _validate_dir_path(path: Path, field_name: str) -> None:
+    """校验目录路径表示合法（非空、非裸 '.'/''、无 NUL 字节）。"""
+    raw_str = str(path)
+    if "\x00" in raw_str:
+        raise ConfigError(f"{field_name} must not contain NUL bytes")
+    if not raw_str.strip() or path == Path("."):
+        raise ConfigError(f"{field_name} must be a valid directory path, got {raw_str!r}")
 
 
 def _get_non_empty_env(env: Mapping[str, str], name: str) -> str | None:
@@ -199,6 +216,9 @@ class Settings:
     full_screenshot_jpeg_subsampling: JpegSubsampling = (
         DEFAULT_FULL_SCREENSHOT_JPEG_SUBSAMPLING
     )
+    templates_dir: Path = DEFAULT_TEMPLATES_DIR
+    max_sequence_steps: int = DEFAULT_MAX_SEQUENCE_STEPS
+    max_sequence_duration_s: float = DEFAULT_MAX_SEQUENCE_DURATION_S
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, str) or self.mode not in VALID_MODES:
@@ -321,6 +341,37 @@ class Settings:
                 f"got {self.full_screenshot_jpeg_subsampling!r}"
             )
 
+        if not isinstance(self.templates_dir, Path):
+            raise ConfigError(
+                f"{ENV_TEMPLATES_DIR} must be a pathlib.Path, got {self.templates_dir!r}"
+            )
+        _validate_dir_path(self.templates_dir, ENV_TEMPLATES_DIR)
+
+        if (
+            not _is_strict_int(self.max_sequence_steps)
+            or self.max_sequence_steps < 1
+            or self.max_sequence_steps > HARD_MAX_SEQUENCE_STEPS
+        ):
+            raise ConfigError(
+                f"{ENV_MAX_SEQUENCE_STEPS} must be an integer in 1..{HARD_MAX_SEQUENCE_STEPS}, "
+                f"got {self.max_sequence_steps!r}"
+            )
+
+        if (
+            isinstance(self.max_sequence_duration_s, bool)
+            or not isinstance(self.max_sequence_duration_s, (int, float))
+            or not math.isfinite(self.max_sequence_duration_s)
+            or self.max_sequence_duration_s <= 0.0
+            or self.max_sequence_duration_s > HARD_MAX_SEQUENCE_DURATION_S
+        ):
+            raise ConfigError(
+                f"{ENV_MAX_SEQUENCE_DURATION_S} must be a finite number in "
+                f"(0, {HARD_MAX_SEQUENCE_DURATION_S}], got {self.max_sequence_duration_s!r}"
+            )
+        object.__setattr__(
+            self, "max_sequence_duration_s", float(self.max_sequence_duration_s)
+        )
+
 
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     """从环境变量映射（默认 ``os.environ``）加载并校验运行配置。
@@ -415,6 +466,16 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     mock_image_path = _parse_path_env(source, ENV_MOCK_IMAGE)
     parsed_log_file = _parse_path_env(source, ENV_LOG_FILE)
     log_file = DEFAULT_LOG_FILE if parsed_log_file is None else parsed_log_file
+    parsed_templates_dir = _parse_path_env(source, ENV_TEMPLATES_DIR)
+    templates_dir = (
+        DEFAULT_TEMPLATES_DIR if parsed_templates_dir is None else parsed_templates_dir
+    )
+    max_sequence_steps = _parse_int_env(
+        source, ENV_MAX_SEQUENCE_STEPS, DEFAULT_MAX_SEQUENCE_STEPS
+    )
+    max_sequence_duration_s = _parse_float_env(
+        source, ENV_MAX_SEQUENCE_DURATION_S, DEFAULT_MAX_SEQUENCE_DURATION_S
+    )
 
     return Settings(
         mode=mode,
@@ -431,4 +492,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         mock_image_path=mock_image_path,
         log_file=log_file,
         full_screenshot_jpeg_subsampling=full_screenshot_jpeg_subsampling,
+        templates_dir=templates_dir,
+        max_sequence_steps=max_sequence_steps,
+        max_sequence_duration_s=max_sequence_duration_s,
     )
