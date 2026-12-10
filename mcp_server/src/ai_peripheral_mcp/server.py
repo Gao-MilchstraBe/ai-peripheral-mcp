@@ -1004,17 +1004,52 @@ def create_server(
             "message": _sanitize_maps_message(message),
         }
 
-    def _map_run_error(error_code: MapErrorCode | str, message: str) -> dict[str, Any]:
+    def _map_run_error(
+        error_code: MapErrorCode | str,
+        message: str,
+        *,
+        map_id: Any = None,
+        edges: Any = None,
+        elapsed_ms: float = 0.0,
+    ) -> dict[str, Any]:
+        """构造与 ``MapRunOutcome.to_public_dict()`` 同形的预检/加载失败结果。"""
         code_str = (
             error_code.value if isinstance(error_code, MapErrorCode) else str(error_code)
+        )
+        planned_edges = (
+            [edge_id for edge_id in edges if isinstance(edge_id, str)]
+            if isinstance(edges, (list, tuple))
+            else []
         )
         return {
             "ok": False,
             "status": "error",
+            "run_id": None,
+            "map_id": map_id if isinstance(map_id, str) else None,
+            "planned_edges": planned_edges,
+            "completed_edges": 0,
+            "total_edges": len(planned_edges),
+            "completed_steps": 0,
+            "total_steps": 0,
+            "elapsed_ms": round(max(elapsed_ms, 0.0), 2),
+            "start_node": None,
+            "final_node": None,
+            "edge_results": [],
+            "business_commands_sent": 0,
+            "may_have_taken_effect": False,
+            "failed_edge_index": None,
+            "failed_edge_id": None,
+            "failed_step_index": None,
+            "failure_phase": "precheck",
+            "failed_step_may_have_taken_effect": False,
             "error_code": code_str,
             "message": _sanitize_maps_message(message),
-            "may_have_taken_effect": False,
-            "business_commands_sent": 0,
+            "release_all_attempted": False,
+            "release_all_succeeded": None,
+            "blocked_edges": [],
+            "safe_prefix_edges": [],
+            "diagnostics": {},
+            "frame_meta": None,
         }
 
     # 进程内地图读写锁（与 hid_exec_lock 分段获取、永不嵌套）
@@ -2122,18 +2157,24 @@ def create_server(
         include_screenshot_on_failure: bool = True,
     ) -> Any:
         """按显式边序列执行控制地图（快照预检与门禁 0 HID、共享截止时间、支持 release_all 急停代次与失败诊断图）。"""
+        t_queued = time.monotonic()
         if not isinstance(include_screenshot_on_failure, bool):
             return _map_run_error(
                 MapErrorCode.INVALID_ARG,
                 f"include_screenshot_on_failure must be a bool, got {include_screenshot_on_failure!r}",
+                map_id=map_id,
+                edges=edges,
+                elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
             )
         if not isinstance(allow_irreversible, bool):
             return _map_run_error(
                 MapErrorCode.INVALID_ARG,
                 f"allow_irreversible must be a strict bool, got {allow_irreversible!r}",
+                map_id=map_id,
+                edges=edges,
+                elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
             )
 
-        t_queued = time.monotonic()
         with control_lock:
             start_stop_gen = stop_generation
 
@@ -2141,9 +2182,21 @@ def create_server(
             with maps_io_lock:
                 snapshot = map_store.load_snapshot(map_id)
         except ControlMapError as exc:
-            return _map_run_error(exc.code, exc.message)
+            return _map_run_error(
+                exc.code,
+                exc.message,
+                map_id=map_id,
+                edges=edges,
+                elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+            )
         except ProtocolError as exc:
-            return _map_run_error(exc.code.value, exc.message)
+            return _map_run_error(
+                exc.code.value,
+                exc.message,
+                map_id=map_id,
+                edges=edges,
+                elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+            )
 
         _ensure_owned_mock_ready()
 
@@ -2181,9 +2234,21 @@ def create_server(
                     started_monotonic=t_queued,
                 )
             except ControlMapError as exc:
-                return _map_run_error(exc.code, exc.message)
+                return _map_run_error(
+                    exc.code,
+                    exc.message,
+                    map_id=map_id,
+                    edges=edges,
+                    elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+                )
             except ProtocolError as exc:
-                return _map_run_error(exc.code.value, exc.message)
+                return _map_run_error(
+                    exc.code.value,
+                    exc.message,
+                    map_id=map_id,
+                    edges=edges,
+                    elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+                )
             finally:
                 with control_lock:
                     if active_cancel_event is cancel_event:
