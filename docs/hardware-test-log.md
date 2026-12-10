@@ -458,3 +458,86 @@
 | `DEFAULT_MATCH_THRESHOLD` | `mcp_server/src/ai_peripheral_mcp/vision.py` | `0.85` | 有效命中 `0.9524–1.0000`，缺失控件 `≤ 0.7447` | `0.85`（维持） |
 | `DEFAULT_AMBIGUITY_MARGIN` | `mcp_server/src/ai_peripheral_mcp/vision.py` | `0.05` | 重复按钮主次峰 `1.0000` vs `0.9524`（差 `0.0476 < 0.05`）准确拦截 | `0.05`（维持） |
 | `DEFAULT_PIXEL_DIFF_THRESHOLD` | `mcp_server/src/ai_peripheral_mcp/vision.py` | `12` | MJPG 静态帧差 `0.0`，UI 状态切换 `changed_ratio=0.87–0.88` | `12`（维持） |
+
+---
+
+## v0.2 Phase 2 PR3 控制地图真机验收（2026-12-10）
+
+> **范围**：Linux 控制机（Omarchy，内核 `7.3.6`）+ **Arch Linux 目标机**（`Linux 7.3.6-arch1-1`、KDE Plasma 6 / `kwin_wayland`、Chrome kiosk、`1920×1080`）。
+>
+> **链路**：串口 `/dev/serial/by-id/usb-1a86_USB_Single_Serial_5D4F054045-if00`（→ `/dev/ttyACM0`）；采集卡 `USB3 Video` `/dev/video4`（`MJPG 1920×1080`）。
+>
+> **方法**：全部通过 `PERIPHERAL_MODE=real` 的真实 `ai-peripheral-mcp` stdio MCP 会话执行；使用仓库内 `tools/hwtest/stage8_driver.py` 驱动，V5 并发急停使用临时 asyncio 脚本（同一 MCP 会话内并发 `map_run` + `release_all`）。测试页为本地静态 HTML，含 `order_form` / `fill_and_open_confirm` / `confirm_dialog` / `order_submitted` / `validation_error_dialog` 5 个确定状态；页面通过 HID 键入 gzip+base64 上传到目标机 `/tmp`（该目标机 SSH 与 Taildrop 不可用），不随仓库提交。
+>
+> **口径**：只记录本轮实际执行的用例；未执行的用例明确标注，不以 Mock 结果替代真机结论。
+
+### A. V1 资产保存 / 加载往返
+
+连续保存 `cmap_demo_01` → `cmap_demo_05`，每次均为新 ID（PR3 不支持覆写，使用 `base_map_id` 继承），`map_get(check_integrity=True)` 校验完整锚点：
+
+| 地图 | 锚点 / 节点 / 边 | `map_save` 墙钟 | 完整性 | 当前节点识别 |
+| :--- | :--- | ---: | :--- | :--- |
+| `cmap_demo_01` | 4 / 1 / 1 | 0.2004 s | full / ok | `order_form`（`map_get` 0.207 s） |
+| `cmap_demo_02` | 5 / 2 / 2 | 0.1905 s | full / ok | `fill_and_open_confirm`（`map_get` 1.138 s） |
+| `cmap_demo_03` | 8 / 3 / 4 | 0.1906 s | full / ok | `confirm_dialog`（`map_get` 0.981 s） |
+| `cmap_demo_04` | 9 / 4 / 5 | 0.1994 s | full / ok | `order_submitted`（`map_get` 1.388 s） |
+| `cmap_demo_05` | 11 / 5 / 7 | 0.1937 s | full / ok | `validation_error_dialog`（`map_get` 1.950 s） |
+
+- 5 次 `map_save` 全部 `ok=true`，`dry_run=false`；墙钟 **0.1905–0.2004 s**（中位约 0.194 s），远低于 500 ms 参考线。
+- 5 个页面状态均由 `detect_current_node` 唯一、准确识别，无 `unknown` / `ambiguous`。
+- 本轮地图锚点大多未带 `search_region`，`map_get` 的全帧匹配耗时随锚点/节点数增至约 1–2 s；这是只读诊断耗时，不影响保存正确性，后文 V2/V4 给出优化与边界。
+
+### B. V2 可逆 2 边路径（10 轮）
+
+路径：`order_form` → `fill_order_code` → `fill_and_open_confirm` → `open_confirm_dialog` → `confirm_dialog`；每轮后 `cancel_confirm` 重置回 `order_form`。
+
+| 地图 | 锚点/节点 | 10 轮结果 | 端到端耗时（median / min–max） | 成功轮图像 | 订单码 OCR |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| `cmap_demo_10`（完整 5 状态 + `search_region`） | 11 / 5 | **10/10 `completed`**，`completed_edges=2`，`final_node=confirm_dialog` | **1847.4 ms** / 1842.6–1929.0 ms | 0 B | `ORD-3001`…`ORD-3010` **10/10** 精确 |
+| `cmap_demo_09`（lean + `search_region`） | 10 / 5 | **10/10 `completed`**，`completed_edges=2`，`final_node=confirm_dialog` | **1487.2 ms** / 1428.0–1502.3 ms | 0 B | `ORD-3001`…`ORD-3010` **10/10** 精确 |
+| `cmap_demo_06`（lean，无 `search_region`，全帧匹配） | 10 / 5 | 10/10 `completed` | 3129.3 ms / 3108.4–3176.3 ms | 0 B | 10/10 精确（前序记录） |
+| `cmap_demo_05`（完整 5 状态，无 `search_region`） | 11 / 5 | 3/3 `completed` | 4819.1–4953.3 ms（单轮） | 0 B | — |
+
+- 采用带 `search_region` 的完整 5 状态地图时，**10/10 成功且 median 1847 ms**，满足 2 边可逆路径的 3.5 s 判据，不再依赖“lean 地图”这一让步条件。
+- 不带 `search_region` 时，同一路径因全帧模板匹配而显著变慢；完整 5 状态地图单轮约 4.8 s，**超出 3.5 s 判据**。差异来自地图编写，不是执行器逻辑。
+
+### C. V3 不可逆门禁（负向）
+
+`cmap_demo_06` / `cmap_demo_07`，5 个负向用例（默认拒绝；`allow_irreversible=true` 无确认；正确确认；错误确认；非终边不可逆路径）：
+
+- **5/5** 返回 `ok=false`、`status=blocked`、`error_code=IRREVERSIBLE_GATE_BLOCKED`；
+- `blocked_edges=["submit_order"]`、`safe_prefix_edges=["fill_order_code","open_confirm_dialog"]`；
+- `business_commands_sent=0`、`may_have_taken_effect=false`、`completed_edges=0`、`image_bytes=0`；
+- 每次执行后页面仍为 `order_form`（截图核对）。
+
+**边界**：PR2/PR3 对不可逆边执行静态拒绝，即使 `allow_irreversible=true` + 精确确认也不执行；因此设计 9.2 的“正向 5 轮准确提交”**本轮未执行、未验证**，属后续独立 PR，不能写成 V3 全部通过。
+
+### D. V4 漂移与错节点（3 类各 3 轮）
+
+| 用例 | 设置 | 结果 |
+| :--- | :--- | :--- |
+| 分辨率不匹配 | `cmap_720_01`（1280×720）跑在 1920×1080 采集流 | **3/3 `RESOLUTION_MISMATCH`**，`failure_phase=start_node_check`，0 HID，诊断图 68,044 B，耗时 11–41 ms |
+| 起点漂移 | 页面停在 `fill_and_open_confirm`，执行要求起点 `order_form` 的 `open_without_code` | **3/3 `START_NODE_MISMATCH`**，`observed_node=fill_and_open_confirm`，0 HID，诊断图 66,397–66,482 B，耗时 1.29–1.37 s |
+| 错误节点（A：无 `search_region`，默认 `max_frame_age_s=1.0`） | `cmap_demo_06`，空表单点 `OPEN CONFIRM` 实际落到 `validation_error_dialog` | 3/3 `STALE_MATCH_FRAME`，`observed_node=null`，诊断帧年龄 **1.2154 / 1.3123 / 1.3531 s**，`business_commands_sent=2`、`may_have_taken_effect=true`，诊断图 60,422 B |
+| 错误节点（B：同一地图，`max_frame_age_s=3.0`） | 同上 | **3/3 `WRONG_NODE_REACHED`**，`observed_node=validation_error_dialog`，60,422 B |
+| 错误节点（C：带 `search_region`，默认 `max_frame_age_s=1.0`） | `cmap_demo_09`，同上 | **3/3 `WRONG_NODE_REACHED`**，`observed_node=validation_error_dialog`，60,422 B，耗时 1.70–1.74 s |
+
+用例 A 的根因已在同一硬件上单独测量：无 `search_region` 时，`cmap_demo_06` 的 7 个唯一锚点在 1920×1080 全帧上每个耗时约 83–99 ms，`detect_current_node` 整体 **1.143–1.366 s**；给同样锚点加窄搜索区后整体降至 **43–76 ms**。执行器的诊断帧年龄检查在匹配完成后再次校验，默认 1.0 s 因此被超过，返回 `STALE_MATCH_FRAME`（安全失败：不再派发 HID，但诊断码不是 `WRONG_NODE_REACHED`）。这是地图编写建议与默认参数的交互，不是帧序号或节点判定逻辑错误；**带 `search_region` 的地图在默认参数下 3/3 正常返回 `WRONG_NODE_REACHED`**。
+
+### E. V5 急停、脱敏与无粘键
+
+`cmap_demo_08`（首边 `slow_fill` 含 2 s sleep，后续 `open_confirm_dialog`），每轮在 `map_run` 启动 1.5 s 后并发调用 `release_all`：
+
+- **3/3 `CANCELLED`**，`completed_edges=0`，后续 `open_confirm_dialog` 0 派发；
+- `business_commands_sent=1`（仅取消前的输入框定位/点击相关命令，无 `type`、无 `open` 点击）；
+- `release_all` **3/3 `ok=true`**，会话结束前最终 `release_all` 也 `ok=true`；
+- 3/3 执行后页面仍为 `order_form`；
+- 服务日志 5,783 B，测试敏感串 `TOPSECRET-7788` 出现 **0 次**；
+- 键盘无粘键：点击输入框后 `type_text("v5ok")` 截图逐字为小写 `v5ok`，`ctrl+a` + `backspace` 清空后 `map_get` 回到 `order_form`，无 Shift/Ctrl 残留。
+
+### F. 本轮结论与边界
+
+- **通过（本环境、本范围）**：V1 保存/加载/完整性/状态识别；V2 完整 5 状态地图 2 边可逆 10 轮（median 1847 ms、0 B）；V4 分辨率不匹配、起点漂移、错误节点三类各 3/3；V5 急停、脱敏、无粘键。
+- **部分通过**：V3 仅负向 5/5 通过；正向不可逆执行未实现、未测，不计入通过。
+- **地图编写条件**：为满足默认 `max_frame_age_s=1.0` 下的诊断时效并获得 3.5 s 内的执行耗时，锚点应提供 `search_region`；无搜索区的全帧匹配地图在超时诊断时可能返回 `STALE_MATCH_FRAME`（安全失败），也可由调用方显式增大 `max_frame_age_s`，但会放宽所有帧年龄检查。
+- **未覆盖**：Windows / macOS 目标机；1920×1080 之外的分辨率与缩放；真实业务应用（本轮为 5 状态静态测试页）；V3 正向；不可逆执行、`map_delete`、`target_node`、`overwrite` 等延后项。

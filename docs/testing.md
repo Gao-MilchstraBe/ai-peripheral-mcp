@@ -149,6 +149,22 @@ uv run python ../firmware/test/verify_py_cpp_wire.py /tmp/fw_stdio_sim
 
 ---
 
+## 控制地图 Phase 2 真机验收（2026-12-10）
+
+在 Linux 控制机 + Arch Linux（KDE Plasma 6 / `kwin_wayland`）目标机、`1920×1080` / MJPG 上完成第一轮真机验收；方法、原始数据与限制见 [hardware-test-log.md](./hardware-test-log.md) 的「v0.2 Phase 2 PR3 控制地图真机验收」：
+
+- **V1**：5 个地图连续保存（4 → 11 个锚点），完整性 `full/ok`，5 个状态节点识别全部准确，`map_save` 墙钟 0.19–0.20 s。
+- **V2**：完整 5 状态地图的 2 边可逆路径 **10/10**，median **1847 ms**、0 B 图像；lean 地图 **10/10**，median 1487 ms。
+- **V3**：负向 **5/5** `IRREVERSIBLE_GATE_BLOCKED`、0 HID、0 图像；**正向不可逆执行按 PR2/PR3 边界未实现，未验证**，不能写成 V3 全部通过。
+- **V4**：分辨率不匹配、起点漂移、错误节点三类各 **3/3**。默认 `max_frame_age_s=1.0` 下锚点应带 `search_region`；无搜索区的全帧匹配地图在超时诊断时可能因匹配耗时超过年龄上限返回 `STALE_MATCH_FRAME`（安全失败，非 `WRONG_NODE_REACHED`）；带搜索区时 3/3 正常返回 `WRONG_NODE_REACHED`。
+- **V5**：并发 `release_all` **3/3 `CANCELLED`**、后续边 0 派发、日志敏感串 0 次、无粘键。
+
+未覆盖：Windows / macOS 目标机、其他分辨率与缩放、真实业务应用、V3 正向。以上为当前证据边界，不据此宣称「V1–V5 全部通过」。
+
+对应的 v0.2 计划见 [roadmap.md](./roadmap.md)。
+
+---
+
 ## 未覆盖 / 待验证
 
 以下项目在 v0.1 **没有足够证据**，不要对外写成已通过：
@@ -161,10 +177,7 @@ uv run python ../firmware/test/verify_py_cpp_wire.py /tmp/fw_stdio_sim
 - BIOS / 登录界面；
 - 中文输入；
 - 睡眠唤醒后的自动重枚举；
-- 产品目标模型下的清晰度验收；
-- 控制地图 Phase 2 真机验收 **V1–V5**（2 边可逆路径实机闭环、门禁负向 0 HID、漂移/错节点诊断、急停无粘键、实机日志脱敏）：**待验证**（PR3 仅完成无硬件 Mock 端到端，尚未上板实测）。
-
-对应的 v0.2 计划见 [roadmap.md](./roadmap.md)。
+- 产品目标模型下的清晰度验收。
 
 ---
 
