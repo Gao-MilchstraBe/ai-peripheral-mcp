@@ -16,6 +16,8 @@ from ai_peripheral_mcp.vision import (
     TemplateStore,
     VisionResolutionError,
     compute_region_diff,
+    decode_template_bytes,
+    encode_template_png,
     match_template,
     pixel_to_norm,
     validate_template_id,
@@ -185,3 +187,28 @@ def test_template_store_security_and_limits(tmp_path: Path) -> None:
     Image.new("RGB", (200, 200), (10, 20, 30)).save(huge_path)
     with pytest.raises(ProtocolError):
         store.load_template("huge")
+
+
+def test_encode_decode_template_bytes_roundtrip_and_guards() -> None:
+    button = _make_distinct_button()
+    png_bytes, width, height, std = encode_template_png(button)
+    assert png_bytes.startswith(b"\x89PNG")
+    assert (width, height) == (36, 24)
+    assert std > 0.0
+
+    loaded = decode_template_bytes("anchor_1", png_bytes)
+    assert loaded.template_id == "anchor_1"
+    assert loaded.width == width and loaded.height == height
+    assert loaded.image_bgr.shape == (24, 36, 3)
+
+    for bad_bytes in (b"", b"not a png"):
+        with pytest.raises(ProtocolError):
+            decode_template_bytes("anchor_1", bad_bytes)
+    with pytest.raises(ProtocolError):
+        decode_template_bytes("anchor_1", png_bytes, max_file_bytes=len(png_bytes) - 1)
+    with pytest.raises(ProtocolError):
+        decode_template_bytes("../escape", png_bytes)
+    with pytest.raises(ProtocolError):
+        encode_template_png(np.full((24, 36, 3), 7, dtype=np.uint8))
+    with pytest.raises(ProtocolError):
+        encode_template_png(button, max_file_bytes=16)

@@ -17,7 +17,7 @@ import math
 import os
 from pathlib import Path
 import re
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import cv2
 import numpy as np
@@ -105,6 +105,12 @@ class SavedTemplateInfo:
     frame_height: int
     region: tuple[int, int, int, int]
     std: float
+
+
+class TemplateProvider(Protocol):
+    """只读模板提供者接口（``TemplateStore`` 与地图内存快照均可实现）。"""
+
+    def load_template(self, template_id: str) -> LoadedTemplate: ...
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -232,6 +238,105 @@ def validate_template_bgr(
             "solid or near-constant regions cause false 1.0 template matches",
         )
     return (w, h, std)
+
+
+def encode_template_png(
+    template_bgr: Any,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_TEMPLATE_BYTES,
+    max_pixels: int = DEFAULT_MAX_TEMPLATE_PIXELS,
+    min_std: float = MIN_TEMPLATE_STD,
+) -> tuple[bytes, int, int, float]:
+    """校验 BGR 模板并无损编码为 PNG，返回 ``(png_bytes, width, height, std)``。
+
+    地图锚点在保存时使用本函数生成**最终写入磁盘的同一份字节**，哈希与解码都基于该字节，
+    避免“先写一份、再读一份”造成的内容漂移。
+    """
+    if not _is_strict_int(max_file_bytes) or max_file_bytes <= 0:
+        raise ProtocolError(
+            ErrorCode.INVALID_ARG,
+            f"max_file_bytes must be a positive integer, got {max_file_bytes!r}",
+        )
+    if not _is_strict_int(max_pixels) or max_pixels <= 0:
+        raise ProtocolError(
+            ErrorCode.INVALID_ARG,
+            f"max_pixels must be a positive integer, got {max_pixels!r}",
+        )
+    bgr = frame_to_bgr_array(template_bgr)
+    width, height, std = validate_template_bgr(
+        bgr, min_std=min_std, max_pixels=max_pixels
+    )
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    buffer = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(buffer, format="PNG")
+    png_bytes = buffer.getvalue()
+    if len(png_bytes) > max_file_bytes:
+        raise ProtocolError(
+            ErrorCode.INVALID_ARG,
+            f"Encoded template PNG exceeds byte limit {max_file_bytes}: {len(png_bytes)}",
+        )
+    return png_bytes, width, height, std
+
+
+def decode_template_bytes(
+    template_id: str,
+    raw_bytes: bytes,
+    *,
+    path: Path | None = None,
+    max_file_bytes: int = DEFAULT_MAX_TEMPLATE_BYTES,
+    max_pixels: int = DEFAULT_MAX_TEMPLATE_PIXELS,
+    min_std: float = MIN_TEMPLATE_STD,
+) -> LoadedTemplate:
+    """从内存字节解码并校验受控模板（与 ``TemplateStore.load_template`` 共用守卫）。"""
+    clean_id = validate_template_id(template_id)
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise ProtocolError(
+            ErrorCode.INVALID_ARG,
+            f"Template bytes must be bytes, got {type(raw_bytes).__name__}",
+        )
+    if len(raw_bytes) <= 0 or len(raw_bytes) > max_file_bytes:
+        raise ProtocolError(
+            ErrorCode.INVALID_ARG,
+            f"Template {clean_id!r} byte length {len(raw_bytes)} is outside "
+            f"allowed range (1..{max_file_bytes})",
+        )
+    try:
+        with Image.open(io.BytesIO(bytes(raw_bytes))) as img:
+            width, height = img.size
+            if width < MIN_TEMPLATE_SIDE_PX or height < MIN_TEMPLATE_SIDE_PX:
+                raise ProtocolError(
+                    ErrorCode.INVALID_ARG,
+                    f"Template {clean_id!r} dimensions {width}x{height} are below "
+                    f"minimum {MIN_TEMPLATE_SIDE_PX}x{MIN_TEMPLATE_SIDE_PX}",
+                )
+            if width * height > max_pixels:
+                raise ProtocolError(
+                    ErrorCode.INVALID_ARG,
+                    f"Template {clean_id!r} pixel count {width * height} exceeds "
+                    f"limit {max_pixels}",
+                )
+            rgb = img.convert("RGB")
+            rgb_arr = np.asarray(rgb, dtype=np.uint8)
+    except ProtocolError:
+        raise
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ProtocolError(
+            ErrorCode.INVALID_ARG,
+            f"Failed to decode template {clean_id!r}: {exc}",
+        ) from exc
+
+    bgr = np.ascontiguousarray(cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR))
+    valid_width, valid_height, std = validate_template_bgr(
+        bgr, min_std=min_std, max_pixels=max_pixels
+    )
+    return LoadedTemplate(
+        template_id=clean_id,
+        path=path if path is not None else Path(f"{clean_id}.png"),
+        image_bgr=bgr,
+        width=valid_width,
+        height=valid_height,
+        std=std,
+    )
 
 
 def compute_region_diff(
@@ -507,43 +612,13 @@ class TemplateStore:
                 f"Template {clean_id!r} exceeds byte limit {self._max_file_bytes}",
             )
 
-        try:
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                w, h = img.size
-                if w < MIN_TEMPLATE_SIDE_PX or h < MIN_TEMPLATE_SIDE_PX:
-                    raise ProtocolError(
-                        ErrorCode.INVALID_ARG,
-                        f"Template {clean_id!r} dimensions {w}x{h} are below minimum "
-                        f"{MIN_TEMPLATE_SIDE_PX}x{MIN_TEMPLATE_SIDE_PX}",
-                    )
-                if w * h > self._max_pixels:
-                    raise ProtocolError(
-                        ErrorCode.INVALID_ARG,
-                        f"Template {clean_id!r} pixel count {w * h} exceeds limit {self._max_pixels}",
-                    )
-                rgb = img.convert("RGB")
-                rgb_arr = np.asarray(rgb, dtype=np.uint8)
-        except ProtocolError:
-            raise
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
-            raise ProtocolError(
-                ErrorCode.INVALID_ARG,
-                f"Failed to decode template {clean_id!r}: {exc}",
-            ) from exc
-
-        bgr = np.ascontiguousarray(cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR))
-        valid_w, valid_h, std = validate_template_bgr(
-            bgr,
-            min_std=self._min_template_std,
-            max_pixels=self._max_pixels,
-        )
-        return LoadedTemplate(
-            template_id=clean_id,
+        return decode_template_bytes(
+            clean_id,
+            raw_bytes,
             path=target,
-            image_bgr=bgr,
-            width=valid_w,
-            height=valid_h,
-            std=std,
+            max_file_bytes=self._max_file_bytes,
+            max_pixels=self._max_pixels,
+            min_std=self._min_template_std,
         )
 
     def save_from_frame(

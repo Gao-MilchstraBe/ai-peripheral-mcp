@@ -24,7 +24,7 @@ uv sync --frozen
 uv run pytest -q
 ```
 
-v0.1 结果：**148 passed**。
+v0.1 基线：**148 passed**；Phase 2 PR1（配置、锚点编解码、`MapStore`/编译器）后：**178 passed**。
 
 单文件或单用例：
 
@@ -120,7 +120,7 @@ uv run python ../firmware/test/verify_py_cpp_wire.py /tmp/fw_stdio_sim
 | 落点精度 | 13 个标定点（9 网格 + 四角 0.5% 内缩），光标尖端 vs 下达坐标最大 **2.2 px**；vs 红十字中心最大 2.5 px | ≤4 px，通过 |
 | 启动 / 退出补释放 | 日志齐全，退出无粘键 | 通过 |
 | 采集通路 | 1920×1080 / MJPG 协商成功，无陈旧帧、无挂死 | 通过 |
-| 自动化测试 | 148 passed | 通过 |
+| 自动化测试 | 178 passed | 通过 |
 | 串口防复位 / 独占 | POSIX A1 打开方式；非 root 第二进程 `EBUSY`；`uptime_ms` 单调 | 通过（Linux） |
 | 软件看门狗 | 裸按停喂约 10.0s 释放；无关指令不续期；拖拽 `move` 续期 | 通过；TWDT 本体未测 |
 | 供电路径 | OTG 续电存活；未观测到整板掉电 | 部分通过；无表计 |
