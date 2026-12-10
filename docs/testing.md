@@ -35,7 +35,7 @@ Phase 2 PR3 无硬件覆盖层（`mcp_server/tests/test_control_map_tools.py`）
 - `maps_io_lock` 并发写/读串行化，以及地图工具参数/结果/异常日志白名单脱敏与绝对存储路径脱敏（`<maps_root>`）；
 - `PERIPHERAL_MAX_MAP_EDGES` 只限制单次 `map_run` 路径长度、不限制图资产总边数（分支图可保存，超长路径 0 HID 拒绝）；
 - 非领域异常（采集 readiness、快照加载、保存、执行器）均落在地图工具结构化错误边界内；执行阶段未知异常保守标记 `may_have_taken_effect=true`；
-- 执行器在已派发业务 HID 后抛 `ControlMapError` / `ProtocolError` 时进入执行阶段模板（保留原错误码、`business_commands_sent` 按实际派发计数、`may_have_taken_effect=true`、best-effort `release_all` 并回填实际结果）；执行器静态校验阶段（0 派发）仍返回 precheck/0 HID。
+- 执行器在已派发业务 HID 后抛 `ControlMapError` / `ProtocolError` / `TransportError` 时进入执行阶段模板（保留原错误码、`business_commands_sent` 按实际派发计数、best-effort `release_all` 并回填实际结果、默认附诊断图）；传输层已尝试释放时沿用其 `release_all_attempted/succeeded`，不重复补发；`TransportError(may_have_taken_effect=False)` 的写前失败不误报步骤/顶层生效；执行器静态校验阶段（0 派发）仍返回 precheck/0 HID。
 
 单文件或单用例：
 

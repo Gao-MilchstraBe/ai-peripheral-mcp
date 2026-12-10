@@ -962,6 +962,8 @@ class _DispatchCountingTransport(HidTransport):
         self._inner = inner
         self.dispatch_attempts = 0
         self.sent_or_maybe_sent = 0
+        self.effect_observed = False
+        self.effect_state_unknown = False
 
     def connect(self) -> None:
         self._inner.connect()
@@ -984,11 +986,15 @@ class _DispatchCountingTransport(HidTransport):
         except TransportError as exc:
             if exc.may_have_taken_effect is True:
                 self.sent_or_maybe_sent += 1
+                self.effect_observed = True
             raise
         except BaseException:
             self.sent_or_maybe_sent += 1
+            self.effect_observed = True
+            self.effect_state_unknown = True
             raise
         self.sent_or_maybe_sent += 1
+        self.effect_observed = True
         return resp
 
     def release_all_best_effort(self) -> TransportResponse | None:
@@ -1124,12 +1130,14 @@ def create_server(
         edges: Any = None,
         elapsed_ms: float = 0.0,
         business_commands_sent: int = 0,
+        may_have_taken_effect: bool = True,
+        effect_state_unknown: bool = True,
         release_all_attempted: bool = False,
         release_all_succeeded: bool | None = None,
         exception_type: str | None = None,
         diagnostics: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """执行阶段异常逃逸模板：不声称 0 HID，保守标记可能已生效。"""
+        """执行阶段异常逃逸模板：默认不声称 0 HID；已知未写出时可显式标记未生效。"""
         payload = _map_run_precheck_error(
             error_code,
             message,
@@ -1137,7 +1145,9 @@ def create_server(
             edges=edges,
             elapsed_ms=elapsed_ms,
         )
-        merged_diagnostics: dict[str, Any] = {"effect_state_unknown": True}
+        merged_diagnostics: dict[str, Any] = {
+            "effect_state_unknown": effect_state_unknown
+        }
         if exception_type is not None:
             merged_diagnostics["exception_type"] = exception_type
         if diagnostics:
@@ -1146,8 +1156,8 @@ def create_server(
             {
                 "failure_phase": "execute",
                 "business_commands_sent": max(0, int(business_commands_sent)),
-                "may_have_taken_effect": True,
-                "failed_step_may_have_taken_effect": True,
+                "may_have_taken_effect": may_have_taken_effect,
+                "failed_step_may_have_taken_effect": may_have_taken_effect,
                 "release_all_attempted": release_all_attempted,
                 "release_all_succeeded": release_all_succeeded,
                 "diagnostics": merged_diagnostics,
@@ -1169,17 +1179,35 @@ def create_server(
         map_id: Any,
         edges: Any,
         elapsed_ms: float,
+        conservative: bool = False,
     ) -> dict[str, Any]:
-        """处理执行器异常逃逸：已发生派发尝试时尽力补发释放，并按实际计数保守上报。"""
+        """处理执行器异常逃逸：沿用传输层已有释放历史，并按实际派发效果上报。"""
         release_all_attempted = False
         release_all_succeeded: bool | None = None
-        if probe.dispatch_attempts > 0:
+        if isinstance(exc, TransportError) and exc.release_all_attempted:
+            # 传输层已在同一锁内执行过有界释放；不得重复补发或覆盖其结果。
+            release_all_attempted = True
+            release_all_succeeded = exc.release_all_succeeded
+        elif probe.dispatch_attempts > 0:
             release_all_attempted = True
             release_all_succeeded = _best_effort_release_all(
                 active_transport,
                 op_logger,
                 phase="map_run_execute_error",
             )
+
+        if conservative:
+            # 未知异常无法证明执行器没有绕过代理写出 HID，保持保守。
+            may_effect = True
+            effect_unknown = True
+        elif isinstance(exc, TransportError):
+            # 写前断连等明确 may_have_taken_effect=False 的传输错误不得误报生效；
+            # 之前的正常回执或可能生效错误由代理的 effect_observed 汇总。
+            may_effect = bool(exc.may_have_taken_effect) or probe.effect_observed
+            effect_unknown = bool(exc.may_have_taken_effect) or probe.effect_state_unknown
+        else:
+            may_effect = probe.effect_observed or probe.effect_state_unknown
+            effect_unknown = may_effect
         return _map_run_execute_error(
             error_code,
             message,
@@ -1187,6 +1215,8 @@ def create_server(
             edges=edges,
             elapsed_ms=elapsed_ms,
             business_commands_sent=probe.sent_or_maybe_sent,
+            may_have_taken_effect=may_effect,
+            effect_state_unknown=effect_unknown,
             release_all_attempted=release_all_attempted,
             release_all_succeeded=release_all_succeeded,
             exception_type=type(exc).__name__,
@@ -1702,6 +1732,29 @@ def create_server(
             )
         except Exception:
             return None
+
+    def _finalize_map_run_failure(
+        payload: dict[str, Any], include_screenshot: bool
+    ) -> Any:
+        """统一失败返回：执行阶段失败按开关附诊断图，precheck/gate 绝不附图。"""
+        if (
+            payload.get("ok") is False
+            and include_screenshot
+            and payload.get("failure_phase") not in {"precheck", "gate"}
+        ):
+            diag_img = _capture_diagnostic_image(None)
+            if diag_img is not None:
+                return ToolResult(
+                    content=[
+                        mcp_types.TextContent(
+                            type="text",
+                            text=json.dumps(payload, ensure_ascii=False),
+                        ),
+                        diag_img,
+                    ],
+                    structured_content=payload,
+                )
+        return payload
 
     @mcp.tool()
     def capture_template(
@@ -2382,6 +2435,8 @@ def create_server(
         # 计数代理只观察执行器实际派发到传输层的业务命令；异常逃逸时用于区分
         # “静态预检 0 HID”与“执行阶段效果未知”，并保证不篡改指令内容。
         probe = _DispatchCountingTransport(active_transport)
+        failure_payload: dict[str, Any] | None = None
+        outcome = None
         with hid_exec_lock:
             nonlocal active_cancel_event
             with control_lock:
@@ -2416,33 +2471,48 @@ def create_server(
             except ControlMapError as exc:
                 if probe.dispatch_attempts == 0:
                     # 执行器静态校验/路径编译抛出：尚未向传输层派发任何业务命令。
-                    return _map_run_precheck_error(
+                    failure_payload = _map_run_precheck_error(
                         exc.code,
                         exc.message,
                         map_id=map_id,
                         edges=edges,
                         elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
                     )
-                return _map_run_execute_exception(
-                    exc.code,
-                    exc.message,
-                    exc=exc,
-                    probe=probe,
-                    op_logger=op_logger,
-                    map_id=map_id,
-                    edges=edges,
-                    elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
-                )
+                else:
+                    failure_payload = _map_run_execute_exception(
+                        exc.code,
+                        exc.message,
+                        exc=exc,
+                        probe=probe,
+                        op_logger=op_logger,
+                        map_id=map_id,
+                        edges=edges,
+                        elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+                    )
             except ProtocolError as exc:
                 if probe.dispatch_attempts == 0:
-                    return _map_run_precheck_error(
+                    failure_payload = _map_run_precheck_error(
                         exc.code.value,
                         exc.message,
                         map_id=map_id,
                         edges=edges,
                         elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
                     )
-                return _map_run_execute_exception(
+                else:
+                    failure_payload = _map_run_execute_exception(
+                        exc.code.value,
+                        exc.message,
+                        exc=exc,
+                        probe=probe,
+                        op_logger=op_logger,
+                        map_id=map_id,
+                        edges=edges,
+                        elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+                    )
+            except TransportError as exc:
+                # 写前断连等 may_have_taken_effect=False 的传输错误按实际效果上报；
+                # 传输层已尝试释放时沿用其历史，绝不重复补发或覆盖结果。
+                failure_payload = _map_run_execute_exception(
                     exc.code.value,
                     exc.message,
                     exc=exc,
@@ -2453,7 +2523,7 @@ def create_server(
                     elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
                 )
             except Exception as exc:
-                return _map_run_execute_exception(
+                failure_payload = _map_run_execute_exception(
                     "INTERNAL_ERROR",
                     f"Unexpected map run failure ({type(exc).__name__})",
                     exc=exc,
@@ -2462,33 +2532,23 @@ def create_server(
                     map_id=map_id,
                     edges=edges,
                     elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+                    conservative=True,
                 )
             finally:
                 with control_lock:
                     if active_cancel_event is cancel_event:
                         active_cancel_event = None
 
+        if failure_payload is not None:
+            return _finalize_map_run_failure(
+                failure_payload, include_screenshot_on_failure
+            )
+
+        assert outcome is not None
         payload = outcome.to_public_dict()
         if isinstance(payload.get("message"), str):
             payload["message"] = _sanitize_maps_message(payload["message"])
-        if (
-            not outcome.ok
-            and include_screenshot_on_failure
-            and outcome.failure_phase not in {"precheck", "gate"}
-        ):
-            diag_img = _capture_diagnostic_image(None)
-            if diag_img is not None:
-                return ToolResult(
-                    content=[
-                        mcp_types.TextContent(
-                            type="text",
-                            text=json.dumps(payload, ensure_ascii=False),
-                        ),
-                        diag_img,
-                    ],
-                    structured_content=payload,
-                )
-        return payload
+        return _finalize_map_run_failure(payload, include_screenshot_on_failure)
 
     return mcp
 

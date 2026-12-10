@@ -1633,13 +1633,13 @@ def test_map_tools_wrap_non_domain_load_save_and_execute_errors(
     assert "boom-secret-SECRET_INTERNAL_999" not in log_text
 
 
-def test_map_run_execute_phase_domain_errors_keep_effect_state(
+def test_map_run_execute_phase_errors_keep_effect_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """执行器在已派发 HID 后抛领域异常时，不得回落到 precheck/0 HID 模板。"""
+    """执行器异常逃逸按实际派发/释放/效果状态上报，不得回落到 precheck/0 HID 模板。"""
     import ai_peripheral_mcp.server as server_mod
     from ai_peripheral_mcp.control_map import ControlMapError, MapErrorCode
-    from ai_peripheral_mcp.protocol import ErrorCode, ProtocolError
+    from ai_peripheral_mcp.protocol import ErrorCode, ProtocolError, TransportError
 
     maps_root = tmp_path / "maps"
     patches = _build_patches()
@@ -1704,8 +1704,10 @@ def test_map_run_execute_phase_domain_errors_keep_effect_state(
             assert data["diagnostics"]["dispatch_attempts"] == 1
             assert [f["cmd"] for f in _business_cmds(tx)] == ["move"]
             assert any(f["cmd"] == "release_all" for f in tx.sent_frames)
+            # 执行阶段失败默认附诊断图。
+            assert any(isinstance(b, mcp_types.ImageContent) for b in res.content)
 
-            # 已派发 1 条业务 HID 后抛 ProtocolError：同样不得声称 0 HID。
+            # 已派发 1 条业务 HID 后抛 ProtocolError：同样不得声称 0 HID；关闭截图开关时不附图。
             tx.sent_frames.clear()
             with monkeypatch.context() as m:
                 m.setattr(
@@ -1723,6 +1725,7 @@ def test_map_run_execute_phase_domain_errors_keep_effect_state(
                         "map_id": "domain_v1",
                         "edges": ["fill_and_open_confirm"],
                         "params": {"order_code": "ORD-DOMAIN"},
+                        "include_screenshot_on_failure": False,
                     },
                 )
             data = res.structured_content
@@ -1732,6 +1735,110 @@ def test_map_run_execute_phase_domain_errors_keep_effect_state(
             assert data["business_commands_sent"] == 1
             assert data["may_have_taken_effect"] is True
             assert data["release_all_attempted"] is True
+            assert not any(isinstance(b, mcp_types.ImageContent) for b in res.content)
+
+            # 未知执行异常同样走执行阶段模板并附图。
+            tx.sent_frames.clear()
+            with monkeypatch.context() as m:
+                m.setattr(
+                    server_mod,
+                    "execute_map_run",
+                    _fake_after_dispatch(RuntimeError("unknown execute failure")),
+                )
+                res = await client.call_tool(
+                    "map_run",
+                    {
+                        "map_id": "domain_v1",
+                        "edges": ["fill_and_open_confirm"],
+                        "params": {"order_code": "ORD-DOMAIN"},
+                    },
+                )
+            data = res.structured_content
+            assert data["ok"] is False
+            assert data["error_code"] == "INTERNAL_ERROR"
+            assert data["failure_phase"] == "execute"
+            assert data["may_have_taken_effect"] is True
+            assert data["release_all_attempted"] is True
+            assert any(isinstance(b, mcp_types.ImageContent) for b in res.content)
+
+            # 传输层已尝试过释放：沿用其历史，不得重复补发或覆盖成功结果。
+            tx.sent_frames.clear()
+            with monkeypatch.context() as m:
+                m.setattr(
+                    server_mod,
+                    "execute_map_run",
+                    _fake_after_dispatch(
+                        TransportError(
+                            ErrorCode.SERIAL_TIMEOUT,
+                            "post-hid serial timeout",
+                            may_have_taken_effect=True,
+                            release_all_attempted=True,
+                            release_all_succeeded=True,
+                        )
+                    ),
+                )
+                res = await client.call_tool(
+                    "map_run",
+                    {
+                        "map_id": "domain_v1",
+                        "edges": ["fill_and_open_confirm"],
+                        "params": {"order_code": "ORD-DOMAIN"},
+                        "include_screenshot_on_failure": False,
+                    },
+                )
+            data = res.structured_content
+            assert data["ok"] is False
+            assert data["error_code"] == "SERIAL_TIMEOUT"
+            assert data["failure_phase"] == "execute"
+            assert data["business_commands_sent"] == 1
+            assert data["may_have_taken_effect"] is True
+            assert data["release_all_attempted"] is True
+            assert data["release_all_succeeded"] is True
+            assert not any(f["cmd"] == "release_all" for f in tx.sent_frames)
+
+            # 传输层明确 may_have_taken_effect=False（写前断连）：
+            # 即使发生了派发尝试，也不得误报步骤/顶层已生效。
+            tx.sent_frames.clear()
+
+            def _prewrite_fail(
+                cmd: str,
+                params: dict[str, Any] | None = None,
+                *,
+                timeout_s: float | None = None,
+            ) -> TransportResponse:
+                raise TransportError(
+                    ErrorCode.SERIAL_DISCONNECTED,
+                    "pre-write serial disconnect",
+                    may_have_taken_effect=False,
+                )
+
+            def _fake_dispatch_then_propagate(*_args: Any, **kwargs: Any) -> Any:
+                kwargs["transport"].send_command("move", {"x": 100, "y": 100})
+
+            with monkeypatch.context() as m:
+                m.setattr(tx, "send_command", _prewrite_fail)
+                m.setattr(
+                    server_mod, "execute_map_run", _fake_dispatch_then_propagate
+                )
+                res = await client.call_tool(
+                    "map_run",
+                    {
+                        "map_id": "domain_v1",
+                        "edges": ["fill_and_open_confirm"],
+                        "params": {"order_code": "ORD-DOMAIN"},
+                        "include_screenshot_on_failure": False,
+                    },
+                )
+            data = res.structured_content
+            assert data["ok"] is False
+            assert data["error_code"] == "SERIAL_DISCONNECTED"
+            assert data["failure_phase"] == "execute"
+            assert data["business_commands_sent"] == 0
+            assert data["may_have_taken_effect"] is False
+            assert data["failed_step_may_have_taken_effect"] is False
+            assert data["diagnostics"]["effect_state_unknown"] is False
+            assert data["release_all_attempted"] is True
+            assert _business_cmds(tx) == []
 
             # 执行器静态校验阶段（0 派发）抛 ControlMapError：仍可证明 0 HID。
             tx.sent_frames.clear()
