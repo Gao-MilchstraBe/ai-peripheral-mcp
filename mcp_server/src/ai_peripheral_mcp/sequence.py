@@ -511,6 +511,9 @@ def run_wait_for_condition(
     stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] | None = None,
+    max_frame_age_s: float | None = None,
+    strict_monotonic: bool = False,
+    stop_check: Callable[[], bool] | None = None,
 ) -> WaitResult:
     """在单调截止时间与取消标志约束下轮询采集帧并验证视觉条件。"""
     t_start = clock()
@@ -521,7 +524,21 @@ def run_wait_for_condition(
         else local_deadline
     )
 
-    if stop_event is not None and stop_event.is_set():
+    strict_map_mode = (
+        max_frame_age_s is not None or strict_monotonic or stop_check is not None
+    )
+    # 地图执行器传入的总截止时间若早于本等待自身的局部超时，则超时必须
+    # 归因为 SEQUENCE_TIMEOUT，而不是局部 WAIT_TIMEOUT。
+    shared_deadline_binds = (
+        deadline_monotonic is not None and deadline_monotonic <= local_deadline
+    )
+
+    def _is_cancelled() -> bool:
+        return (stop_event is not None and stop_event.is_set()) or (
+            stop_check is not None and stop_check()
+        )
+
+    if _is_cancelled():
         return WaitResult(
             ok=False,
             status="cancelled",
@@ -537,7 +554,7 @@ def run_wait_for_condition(
             spec.settle_delay_ms / 1000.0,
             max(0.0, effective_deadline - clock()),
         )
-        if _sleep_interruptibly(settle_s, stop_event, sleep_fn):
+        if _sleep_interruptibly(settle_s, stop_event, sleep_fn) or _is_cancelled():
             return WaitResult(
                 ok=False,
                 status="cancelled",
@@ -562,29 +579,51 @@ def run_wait_for_condition(
     last_frame: CapturedFrame | None = None
     last_match: TemplateMatchResult | None = None
     last_diff: RegionDiffResult | None = None
+    saw_stale_frame = False
+    last_stale_age_s: float | None = None
+
+    def _cancelled_wait(detail: str, frame: CapturedFrame | None = None) -> WaitResult:
+        return WaitResult(
+            ok=False,
+            status="cancelled",
+            mode=spec.mode,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail=detail,
+            error_code="CANCELLED",
+            match=last_match,
+            diff=last_diff,
+            last_frame=frame if frame is not None else last_frame,
+        )
+
+    def _can_accept_match(frame: CapturedFrame) -> bool:
+        nonlocal saw_stale_frame, last_stale_age_s
+        if max_frame_age_s is None:
+            return True
+        now_post = clock()
+        age_post = now_post - frame.captured_monotonic
+        if age_post > max_frame_age_s:
+            saw_stale_frame = True
+            last_stale_age_s = age_post
+            return False
+        # effective_deadline 已在调用方扣减清理预留（或等于 local_deadline），此处绝不再重复扣减
+        if now_post >= effective_deadline - 1e-9:
+            return False
+        return True
 
     while True:
-        if stop_event is not None and stop_event.is_set():
-            return WaitResult(
-                ok=False,
-                status="cancelled",
-                mode=spec.mode,
-                elapsed_ms=(clock() - t_start) * 1000.0,
-                samples=samples,
-                detail="Wait cancelled",
-                error_code="CANCELLED",
-                match=last_match,
-                diff=last_diff,
-                last_frame=last_frame,
-            )
+        if _is_cancelled():
+            return _cancelled_wait("Wait cancelled")
 
         now = clock()
-        if now >= effective_deadline and samples > 0:
+        if now >= effective_deadline and (samples > 0 or max_frame_age_s is not None):
             break
 
         try:
             current = capture.get_latest_frame_meta()
         except Exception as exc:
+            if strict_map_mode and _is_cancelled():
+                return _cancelled_wait("Wait cancelled during capture")
             return WaitResult(
                 ok=False,
                 status="error",
@@ -598,10 +637,35 @@ def run_wait_for_condition(
                 last_frame=last_frame,
             )
 
+        if strict_map_mode and _is_cancelled():
+            return _cancelled_wait("Wait cancelled after capture", frame=current)
+
+        if max_frame_age_s is not None:
+            pre_age = clock() - current.captured_monotonic
+            if pre_age > max_frame_age_s:
+                saw_stale_frame = True
+                last_stale_age_s = pre_age
+                last_frame = current
+                remaining_s = effective_deadline - clock()
+                if remaining_s <= 0.0:
+                    break
+                sleep_dt = min(spec.poll_ms / 1000.0, remaining_s)
+                if _sleep_interruptibly(sleep_dt, stop_event, sleep_fn) or _is_cancelled():
+                    return _cancelled_wait("Wait cancelled during polling")
+                continue
+
         seq_token = (current.session_gen, current.grab_seq)
-        is_repeated_seq = (last_seen_seq is not None and seq_token == last_seen_seq) or (
-            min_seq_guard is not None and seq_token == min_seq_guard
-        )
+        if strict_monotonic:
+            floor_seq = min_seq_guard
+            if last_seen_seq is not None and (
+                floor_seq is None or last_seen_seq > floor_seq
+            ):
+                floor_seq = last_seen_seq
+            is_repeated_seq = floor_seq is not None and seq_token <= floor_seq
+        else:
+            is_repeated_seq = (last_seen_seq is not None and seq_token == last_seen_seq) or (
+                min_seq_guard is not None and seq_token == min_seq_guard
+            )
 
         if is_repeated_seq:
             last_frame = current
@@ -622,19 +686,24 @@ def run_wait_for_condition(
                             pixel_diff_threshold=spec.pixel_diff_threshold,
                         )
                         if last_diff.changed_ratio >= spec.min_changed_ratio:
-                            return WaitResult(
-                                ok=True,
-                                status="satisfied",
-                                mode=spec.mode,
-                                elapsed_ms=(clock() - t_start) * 1000.0,
-                                samples=samples,
-                                detail=(
-                                    f"Region changed ratio={last_diff.changed_ratio:.4f} "
-                                    f">= {spec.min_changed_ratio:.4f}"
-                                ),
-                                diff=last_diff,
-                                last_frame=current,
-                            )
+                            if strict_map_mode and _is_cancelled():
+                                return _cancelled_wait(
+                                    "Wait cancelled after evaluation", frame=current
+                                )
+                            if _can_accept_match(current):
+                                return WaitResult(
+                                    ok=True,
+                                    status="satisfied",
+                                    mode=spec.mode,
+                                    elapsed_ms=(clock() - t_start) * 1000.0,
+                                    samples=samples,
+                                    detail=(
+                                        f"Region changed ratio={last_diff.changed_ratio:.4f} "
+                                        f">= {spec.min_changed_ratio:.4f}"
+                                    ),
+                                    diff=last_diff,
+                                    last_frame=current,
+                                )
 
                 elif spec.mode == "screen_stable":
                     if active_baseline is None:
@@ -676,19 +745,24 @@ def run_wait_for_condition(
                                 stable_count >= spec.stable_frames
                                 and stable_elapsed_ms >= spec.stable_ms
                             ):
-                                return WaitResult(
-                                    ok=True,
-                                    status="satisfied",
-                                    mode=spec.mode,
-                                    elapsed_ms=(clock() - t_start) * 1000.0,
-                                    samples=samples,
-                                    detail=(
-                                        f"Screen stable for {stable_count} distinct frames "
-                                        f"({stable_elapsed_ms:.1f}ms)"
-                                    ),
-                                    diff=last_diff,
-                                    last_frame=current,
-                                )
+                                if strict_map_mode and _is_cancelled():
+                                    return _cancelled_wait(
+                                        "Wait cancelled after evaluation", frame=current
+                                    )
+                                if _can_accept_match(current):
+                                    return WaitResult(
+                                        ok=True,
+                                        status="satisfied",
+                                        mode=spec.mode,
+                                        elapsed_ms=(clock() - t_start) * 1000.0,
+                                        samples=samples,
+                                        detail=(
+                                            f"Screen stable for {stable_count} distinct frames "
+                                            f"({stable_elapsed_ms:.1f}ms)"
+                                        ),
+                                        diff=last_diff,
+                                        last_frame=current,
+                                    )
                         else:
                             stable_count = 1
                             stable_since = current.captured_monotonic
@@ -702,34 +776,50 @@ def run_wait_for_condition(
                         threshold=spec.threshold,
                         ambiguity_margin=spec.ambiguity_margin,
                     )
-                    if spec.mode == "template_present" and last_match.status == "found":
-                        return WaitResult(
-                            ok=True,
-                            status="satisfied",
-                            mode=spec.mode,
-                            elapsed_ms=(clock() - t_start) * 1000.0,
-                            samples=samples,
-                            detail=(
-                                f"Template {spec.template_id!r} found with score="
-                                f"{last_match.score:.4f}"
-                            ),
-                            match=last_match,
-                            last_frame=current,
-                        )
-                    if spec.mode == "template_absent" and last_match.status == "not_found":
-                        return WaitResult(
-                            ok=True,
-                            status="satisfied",
-                            mode=spec.mode,
-                            elapsed_ms=(clock() - t_start) * 1000.0,
-                            samples=samples,
-                            detail=(
-                                f"Template {spec.template_id!r} absent "
-                                f"(best score={last_match.score:.4f} < {spec.threshold:.4f})"
-                            ),
-                            match=last_match,
-                            last_frame=current,
-                        )
+                    if (
+                        spec.mode == "template_present"
+                        and last_match.status == "found"
+                    ):
+                        if strict_map_mode and _is_cancelled():
+                            return _cancelled_wait(
+                                "Wait cancelled after evaluation", frame=current
+                            )
+                        if _can_accept_match(current):
+                            return WaitResult(
+                                ok=True,
+                                status="satisfied",
+                                mode=spec.mode,
+                                elapsed_ms=(clock() - t_start) * 1000.0,
+                                samples=samples,
+                                detail=(
+                                    f"Template {spec.template_id!r} found with score="
+                                    f"{last_match.score:.4f}"
+                                ),
+                                match=last_match,
+                                last_frame=current,
+                            )
+                    if (
+                        spec.mode == "template_absent"
+                        and last_match.status == "not_found"
+                    ):
+                        if strict_map_mode and _is_cancelled():
+                            return _cancelled_wait(
+                                "Wait cancelled after evaluation", frame=current
+                            )
+                        if _can_accept_match(current):
+                            return WaitResult(
+                                ok=True,
+                                status="satisfied",
+                                mode=spec.mode,
+                                elapsed_ms=(clock() - t_start) * 1000.0,
+                                samples=samples,
+                                detail=(
+                                    f"Template {spec.template_id!r} absent "
+                                    f"(best score={last_match.score:.4f} < {spec.threshold:.4f})"
+                                ),
+                                match=last_match,
+                                last_frame=current,
+                            )
 
             except VisionResolutionError as exc:
                 return WaitResult(
@@ -758,29 +848,54 @@ def run_wait_for_condition(
                     last_frame=current,
                 )
 
+        if strict_map_mode and _is_cancelled():
+            return _cancelled_wait("Wait cancelled after evaluation")
+
         remaining_s = effective_deadline - clock()
         if remaining_s <= 0.0:
             break
         sleep_dt = min(spec.poll_ms / 1000.0, remaining_s)
-        if _sleep_interruptibly(sleep_dt, stop_event, sleep_fn):
-            return WaitResult(
-                ok=False,
-                status="cancelled",
-                mode=spec.mode,
-                elapsed_ms=(clock() - t_start) * 1000.0,
-                samples=samples,
-                detail="Wait cancelled during polling",
-                error_code="CANCELLED",
-                match=last_match,
-                diff=last_diff,
-                last_frame=last_frame,
-            )
+        if _sleep_interruptibly(sleep_dt, stop_event, sleep_fn) or (
+            strict_map_mode and _is_cancelled()
+        ):
+            return _cancelled_wait("Wait cancelled during polling")
+
+    if strict_map_mode and _is_cancelled():
+        return _cancelled_wait("Wait cancelled at deadline")
+
+    if max_frame_age_s is not None and saw_stale_frame:
+        age_txt = (
+            f"{last_stale_age_s:.3f}s"
+            if last_stale_age_s is not None
+            else f">{max_frame_age_s:.3f}s"
+        )
+        return WaitResult(
+            ok=False,
+            status="error",
+            mode=spec.mode,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail=(
+                f"Matched/polled frame age {age_txt} exceeded limit "
+                f"{max_frame_age_s:.3f}s while waiting for {spec.mode}"
+            ),
+            error_code="STALE_MATCH_FRAME",
+            match=last_match,
+            diff=last_diff,
+            last_frame=last_frame,
+        )
 
     if last_match is not None and last_match.status == "ambiguous":
         err_code = "TEMPLATE_AMBIGUOUS"
         detail = (
             f"Timed out waiting for template {spec.template_id!r}; match remained ambiguous "
             f"(score={last_match.score:.4f}, second={last_match.second_best_score})"
+        )
+    elif strict_map_mode and shared_deadline_binds:
+        err_code = "SEQUENCE_TIMEOUT"
+        detail = (
+            f"Map run deadline reached after {(clock() - t_start) * 1000.0:.1f}ms "
+            f"waiting for {spec.mode}"
         )
     else:
         err_code = "WAIT_TIMEOUT"
@@ -841,6 +956,7 @@ class SequenceOutcome:
     release_all_attempted: bool = False
     release_all_succeeded: bool | None = None
     last_frame: CapturedFrame | None = None
+    entry_failure: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1128,8 +1244,16 @@ def execute_sequence(
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] | None = None,
     started_monotonic: float | None = None,
+    verify_max_frame_age_s: float | None = None,
+    frame_floor_getter: Callable[[], tuple[int, int] | None] | None = None,
+    stop_check: Callable[[], bool] | None = None,
 ) -> SequenceOutcome:
     """在单调截止时间与防重发语义下顺序执行预校验步骤。"""
+    strict_map_mode = (
+        verify_max_frame_age_s is not None
+        or frame_floor_getter is not None
+        or stop_check is not None
+    )
     t0 = started_monotonic if started_monotonic is not None else clock()
     deadline = t0 + max_duration_s
     run_id = uuid.uuid4().hex[:12]
@@ -1159,6 +1283,7 @@ def execute_sequence(
         exc: TransportError | None = None,
         need_release: bool = False,
         frame: CapturedFrame | None = None,
+        entry_failure: bool = False,
     ) -> SequenceOutcome:
         rel_attempted = False
         rel_succeeded: bool | None = None
@@ -1166,10 +1291,17 @@ def execute_sequence(
             rel_attempted, rel_succeeded = _do_release_if_needed(exc)
         diag_frame = frame if frame is not None else last_frame
         if diag_frame is None:
-            try:
-                diag_frame = capture.get_latest_frame_meta()
-            except Exception:
-                diag_frame = None
+            # 地图模式下总截止/急停已触发时绝不再发起诊断抓帧；Phase 1 默认行为不变。
+            skip_diag_capture = strict_map_mode and (
+                deadline - clock() <= _CLEANUP_RESERVE_S
+                or (stop_event is not None and stop_event.is_set())
+                or (stop_check is not None and stop_check())
+            )
+            if not skip_diag_capture:
+                try:
+                    diag_frame = capture.get_latest_frame_meta()
+                except Exception:
+                    diag_frame = None
         return SequenceOutcome(
             ok=False,
             status=status,
@@ -1185,10 +1317,15 @@ def execute_sequence(
             release_all_attempted=rel_attempted,
             release_all_succeeded=rel_succeeded,
             last_frame=diag_frame,
+            entry_failure=entry_failure,
         )
 
-    def _check_dispatch_gate(step_idx: int) -> tuple[bool, SequenceOutcome | None]:
-        if stop_event is not None and stop_event.is_set():
+    def _check_dispatch_gate(
+        step_idx: int, *, entry_failure: bool = False
+    ) -> tuple[bool, SequenceOutcome | None]:
+        if (stop_event is not None and stop_event.is_set()) or (
+            stop_check is not None and stop_check()
+        ):
             return (
                 False,
                 _fail(
@@ -1197,6 +1334,7 @@ def execute_sequence(
                     error_code="CANCELLED",
                     message="Sequence cancelled before dispatching step",
                     need_release=False,
+                    entry_failure=entry_failure,
                 ),
             )
         remaining = deadline - clock()
@@ -1209,6 +1347,7 @@ def execute_sequence(
                     error_code="SEQUENCE_TIMEOUT",
                     message=f"Sequence exceeded time budget ({max_duration_s:.2f}s)",
                     need_release=False,
+                    entry_failure=entry_failure,
                 ),
             )
         return (True, None)
@@ -1216,7 +1355,7 @@ def execute_sequence(
     # 入口前置环境检查（若包含任何 HID 动作则校验 usb_mounted，若包含分辨率敏感动作则锁定分辨率）
     has_hid = any(s.action in HID_ACTIONS for s in steps)
     if has_hid:
-        ok_gate, gate_err = _check_dispatch_gate(0)
+        ok_gate, gate_err = _check_dispatch_gate(0, entry_failure=True)
         if not ok_gate:
             assert gate_err is not None
             return gate_err
@@ -1231,7 +1370,13 @@ def execute_sequence(
                     f"(connected={tx_status.connected}, usb_mounted={tx_status.usb_mounted})"
                 ),
                 may_have_taken_effect=False,
+                entry_failure=True,
             )
+        # status() 可能阻塞；返回后须再次复检急停/总截止，避免在已超预算时启动入口抓帧。
+        ok_gate, gate_err = _check_dispatch_gate(0, entry_failure=True)
+        if not ok_gate:
+            assert gate_err is not None
+            return gate_err
 
     if locked_resolution is not None:
         try:
@@ -1251,6 +1396,7 @@ def execute_sequence(
                         f"expected {locked_resolution[0]}x{locked_resolution[1]}"
                     ),
                     frame=init_frame,
+                    entry_failure=True,
                 )
         except Exception as exc:
             return _fail(
@@ -1258,6 +1404,7 @@ def execute_sequence(
                 step_idx=0,
                 error_code="CAPTURE_ERROR",
                 message=f"Failed to probe initial capture frame: {exc}",
+                entry_failure=True,
             )
 
     for step in steps:
@@ -1285,7 +1432,7 @@ def execute_sequence(
             ms = step.params["ms"]
             sleep_s = min(ms / 1000.0, max(0.0, deadline - clock() - _CLEANUP_RESERVE_S))
             interrupted = _sleep_interruptibly(sleep_s, stop_event, sleep_fn)
-            if interrupted:
+            if interrupted or (stop_check is not None and stop_check()):
                 return _fail(
                     status="cancelled",
                     step_idx=step.index,
@@ -1309,6 +1456,11 @@ def execute_sequence(
                 stop_event=stop_event,
                 clock=clock,
                 sleep_fn=sleep_fn,
+                max_frame_age_s=verify_max_frame_age_s,
+                strict_monotonic=(
+                    frame_floor_getter is not None or verify_max_frame_age_s is not None
+                ),
+                stop_check=stop_check,
             )
             if wres.last_frame is not None:
                 last_frame = wres.last_frame
@@ -1319,8 +1471,11 @@ def execute_sequence(
                     "timeout": "verify_failed",
                     "error": "error",
                 }
+                wait_status = status_map.get(wres.status, "verify_failed")
+                if wres.error_code == "SEQUENCE_TIMEOUT":
+                    wait_status = "timeout"
                 return _fail(
-                    status=status_map.get(wres.status, "verify_failed"),
+                    status=wait_status,
                     step_idx=step.index,
                     error_code=wres.error_code or "WAIT_FAILED",
                     message=wres.detail,
@@ -1384,6 +1539,10 @@ def execute_sequence(
                         if not ok_c:
                             assert gate_c is not None
                             if sent_chunks > 0:
+                                if strict_map_mode:
+                                    rel_att, rel_ok = _do_release_if_needed(None)
+                                    gate_c.release_all_attempted = rel_att
+                                    gate_c.release_all_succeeded = rel_ok
                                 gate_c.may_have_taken_effect = True
                                 gate_c.message = (
                                     f"{gate_c.message} (sent {sent_chunks}/{len(chunks)} chunks)"
@@ -1471,7 +1630,9 @@ def execute_sequence(
                     step.params["park_settle_ms"] / 1000.0,
                     max(0.0, deadline - clock() - _CLEANUP_RESERVE_S),
                 )
-                if _sleep_interruptibly(park_wait, stop_event, sleep_fn):
+                if _sleep_interruptibly(park_wait, stop_event, sleep_fn) or (
+                    stop_check is not None and stop_check()
+                ):
                     return _fail(
                         status="cancelled",
                         step_idx=step.index,
@@ -1628,18 +1789,26 @@ def execute_sequence(
 
         if step.verify is not None:
             assert pre_action_baseline is not None
+            verify_min_seq: tuple[int, int] = (
+                pre_action_baseline.session_gen,
+                pre_action_baseline.grab_seq,
+            )
+            if frame_floor_getter is not None:
+                floor_seq = frame_floor_getter()
+                if floor_seq is not None and floor_seq > verify_min_seq:
+                    verify_min_seq = floor_seq
             vres = run_wait_for_condition(
                 capture,
                 step.verify,
                 baseline_frame=pre_action_baseline,
-                require_newer_than_seq=(
-                    pre_action_baseline.session_gen,
-                    pre_action_baseline.grab_seq,
-                ),
+                require_newer_than_seq=verify_min_seq,
                 deadline_monotonic=deadline - _CLEANUP_RESERVE_S,
                 stop_event=stop_event,
                 clock=clock,
                 sleep_fn=sleep_fn,
+                max_frame_age_s=verify_max_frame_age_s,
+                strict_monotonic=(frame_floor_getter is not None),
+                stop_check=stop_check,
             )
             if vres.last_frame is not None:
                 last_frame = vres.last_frame
@@ -1650,8 +1819,11 @@ def execute_sequence(
                     "timeout": "verify_failed",
                     "error": "error",
                 }
+                verify_status = status_map2.get(vres.status, "verify_failed")
+                if vres.error_code == "SEQUENCE_TIMEOUT":
+                    verify_status = "timeout"
                 return _fail(
-                    status=status_map2.get(vres.status, "verify_failed"),
+                    status=verify_status,
                     step_idx=step.index,
                     error_code=vres.error_code or "VERIFY_FAILED",
                     message=f"Post-action verify failed at step {step.index}: {vres.detail}",

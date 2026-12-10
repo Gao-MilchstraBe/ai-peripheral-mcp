@@ -24,7 +24,7 @@ uv sync --frozen
 uv run pytest -q
 ```
 
-v0.1 基线：**148 passed**；Phase 2 PR1（配置、锚点编解码、`MapStore`/编译器）后：**178 passed**。
+v0.1 基线：**148 passed**；Phase 2 PR1（配置、锚点编解码、`MapStore`/编译器）后：**178 passed**；Phase 2 PR2（节点判定、等待与可逆显式边执行器）后：**212 passed**。
 
 单文件或单用例：
 
