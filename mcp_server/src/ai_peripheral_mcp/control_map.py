@@ -1946,6 +1946,11 @@ class MapStore:
     def _resolve_map_dir(self, map_id: str, *, for_write: bool) -> Path:
         clean_id = validate_map_id(map_id)
         self._check_root_not_symlink()
+        if self._root_resolved.exists() and not self._root_resolved.is_dir():
+            raise ControlMapError(
+                MapErrorCode.INVALID_ARG,
+                f"Maps root is not a directory: {self._root_resolved}",
+            )
         target = self._root_resolved / clean_id
         if target.is_symlink():
             raise ControlMapError(
@@ -2107,10 +2112,7 @@ class MapStore:
             )
         return raw_bytes, loaded
 
-    def load_snapshot(self, map_id: str) -> MapSnapshot:
-        """完整校验并加载地图快照；任何不一致都不返回可用快照。"""
-        clean_id = validate_map_id(map_id)
-        map_dir = self._resolve_map_dir(clean_id, for_write=False)
+    def _read_validated_document(self, map_dir: Path, expected_id: str) -> ControlMap:
         _, data = self._read_map_json(map_dir)
         try:
             control_map = parse_map_document(data)
@@ -2118,10 +2120,10 @@ class MapStore:
             if exc.code == MapErrorCode.MAP_CORRUPTED:
                 raise
             raise ControlMapError(MapErrorCode.MAP_CORRUPTED, exc.message) from exc
-        if control_map.map_id != clean_id:
+        if control_map.map_id != expected_id:
             raise ControlMapError(
                 MapErrorCode.MAP_CORRUPTED,
-                f"map.json map_id {control_map.map_id!r} != directory {clean_id!r}",
+                f"map.json map_id {control_map.map_id!r} != directory {expected_id!r}",
             )
         without_revision = dict(data)
         embedded_revision = without_revision.pop("revision", None)
@@ -2143,6 +2145,19 @@ class MapStore:
             raise ControlMapError(
                 MapErrorCode.MAP_CORRUPTED, "edges exceed configured maximum"
             )
+        return control_map
+
+    def read_map_document(self, map_id: str) -> ControlMap:
+        """读取并校验 ``map.json``（大小、严格 JSON、Schema、目录名与内嵌 revision）；不读取锚点 PNG。"""
+        clean_id = validate_map_id(map_id)
+        map_dir = self._resolve_map_dir(clean_id, for_write=False)
+        return self._read_validated_document(map_dir, clean_id)
+
+    def load_snapshot(self, map_id: str) -> MapSnapshot:
+        """完整校验并加载地图快照；任何不一致都不返回可用快照。"""
+        clean_id = validate_map_id(map_id)
+        map_dir = self._resolve_map_dir(clean_id, for_write=False)
+        control_map = self._read_validated_document(map_dir, clean_id)
         png_bytes: dict[str, bytes] = {}
         loaded_templates: dict[str, LoadedTemplate] = {}
         total_bytes = 0
@@ -2654,8 +2669,22 @@ class MapStore:
             dry_run=False,
         )
 
-    def list_maps(self, include_invalid: bool = True) -> list[MapSummary]:
+    def list_maps(
+        self,
+        include_invalid: bool = True,
+        limit: int | None = None,
+    ) -> list[MapSummary]:
         """列出正式地图目录；单张损坏不影响其余地图。"""
+        if not _is_strict_bool(include_invalid):
+            raise ControlMapError(
+                MapErrorCode.INVALID_ARG,
+                f"include_invalid must be a bool, got {include_invalid!r}",
+            )
+        if limit is not None and (not _is_strict_int(limit) or limit < 1):
+            raise ControlMapError(
+                MapErrorCode.INVALID_ARG,
+                f"limit must be a positive integer or None, got {limit!r}",
+            )
         self._check_root_not_symlink()
         if not self._root_resolved.exists():
             return []
@@ -2681,6 +2710,8 @@ class MapStore:
             summary = self._summarize_map_dir(entry)
             if summary.valid or include_invalid:
                 summaries.append(summary)
+                if limit is not None and len(summaries) >= limit:
+                    break
         return summaries
 
     def _summarize_map_dir(self, map_dir: Path) -> MapSummary:

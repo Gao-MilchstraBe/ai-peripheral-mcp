@@ -2,7 +2,12 @@
 
 from ai_peripheral_mcp import __version__
 from ai_peripheral_mcp.protocol import ErrorCode, VALID_KEYS
-from ai_peripheral_mcp.server import CORE_TOOL_NAMES, TOOL_NAMES, create_server
+from ai_peripheral_mcp.server import (
+    CORE_TOOL_NAMES,
+    MAP_TOOL_NAMES,
+    TOOL_NAMES,
+    create_server,
+)
 
 
 def test_package_version() -> None:
@@ -18,4 +23,5 @@ def test_server_registers_tools() -> None:
     server = create_server()
     assert server is not None
     assert len(CORE_TOOL_NAMES) == 9
-    assert len(TOOL_NAMES) == 13
+    assert MAP_TOOL_NAMES == ("map_list", "map_get", "map_save", "map_run")
+    assert len(TOOL_NAMES) == 17

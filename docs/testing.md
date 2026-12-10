@@ -24,7 +24,18 @@ uv sync --frozen
 uv run pytest -q
 ```
 
-v0.1 基线：**148 passed**；Phase 2 PR1（配置、锚点编解码、`MapStore`/编译器）后：**178 passed**；Phase 2 PR2（节点判定、等待与可逆显式边执行器）后：**212 passed**。
+v0.1 基线：**148 passed**；Phase 2 PR1（配置、锚点编解码、`MapStore`/编译器）后：**178 passed**；Phase 2 PR2（节点判定、等待与可逆显式边执行器）后：**212 passed**；Phase 2 PR3（MCP 四地图工具暴露、`maps_io_lock`、日志脱敏与 FastMCP `Client` Mock E2E，`tests/test_control_map_tools.py`）后：**228 passed**（原有 212 个用例保持全绿，工具数 13 → 17 且原有 13 个工具顺序与签名零改动）。
+
+Phase 2 PR3 无硬件覆盖层（`mcp_server/tests/test_control_map_tools.py`）：
+
+- 工具发现数量（17）与顺序断言、原有 13 个工具输入参数契约冻结、`PERIPHERAL_MAPS_DIR` 哨兵解析；
+- `map_save(dry_run=True)` 零写入、`base_map_id` 继承与覆写、不可变新 ID（`MAP_ALREADY_EXISTS`）、分辨率校验；
+- `map_list` 轻量结构/锚点存在性列表与截断上限（`truncated`）、`map_get` 完整校验 vs 仅结构校验（不读 PNG）与只读单帧节点检测（`matched`/`unknown`/`ambiguous`/`resolution_mismatch`，不取 `hid_exec_lock`、0 HID）；
+- `map_run` 可逆 2 边全链路 Mock E2E（成功 0 B 图像）、起点不匹配、不可逆边静态拒绝（`IRREVERSIBLE_GATE_BLOCKED`，0 HID、无诊断图）、运行失败诊断图策略、`release_all` 急停代次打断；
+- `maps_io_lock` 并发写/读串行化，以及地图工具参数/结果/异常日志白名单脱敏与绝对存储路径脱敏（`<maps_root>`）；
+- `PERIPHERAL_MAX_MAP_EDGES` 只限制单次 `map_run` 路径长度、不限制图资产总边数（分支图可保存，超长路径 0 HID 拒绝）；
+- 非领域异常（采集 readiness、快照加载、保存、执行器）均落在地图工具结构化错误边界内；执行阶段未知异常保守标记 `may_have_taken_effect=true`；
+- 执行器在已派发业务 HID 后抛 `ControlMapError` / `ProtocolError` / `TransportError` 时进入执行阶段模板（保留原错误码、`business_commands_sent` 按实际派发计数、best-effort `release_all` 并回填实际结果、默认附诊断图）；传输层已尝试释放时沿用其 `release_all_attempted/succeeded`，不重复补发；`TransportError(may_have_taken_effect=False)` 的写前失败不误报步骤/顶层生效；执行器静态校验阶段（0 派发）仍返回 precheck/0 HID。
 
 单文件或单用例：
 
@@ -138,6 +149,22 @@ uv run python ../firmware/test/verify_py_cpp_wire.py /tmp/fw_stdio_sim
 
 ---
 
+## 控制地图 Phase 2 真机验收（2026-12-10）
+
+在 Linux 控制机 + Arch Linux（KDE Plasma 6 / `kwin_wayland`）目标机、`1920×1080` / MJPG 上完成第一轮真机验收；方法、原始数据与限制见 [hardware-test-log.md](./hardware-test-log.md) 的「v0.2 Phase 2 PR3 控制地图真机验收」：
+
+- **V1**：5 个地图连续保存（4 → 11 个锚点），完整性 `full/ok`，5 个状态节点识别全部准确，`map_save` 墙钟 0.19–0.20 s。
+- **V2**：完整 5 状态地图的 2 边可逆路径 **10/10**，median **1847 ms**、0 B 图像；lean 地图 **10/10**，median 1487 ms。
+- **V3**：负向 **5/5** `IRREVERSIBLE_GATE_BLOCKED`、0 HID、0 图像；**正向不可逆执行按 PR2/PR3 边界未实现，未验证**，不能写成 V3 全部通过。
+- **V4**：分辨率不匹配、起点漂移、错误节点三类各 **3/3**。默认 `max_frame_age_s=1.0` 下锚点应带 `search_region`；无搜索区的全帧匹配地图在超时诊断时可能因匹配耗时超过年龄上限返回 `STALE_MATCH_FRAME`（安全失败，非 `WRONG_NODE_REACHED`）；带搜索区时 3/3 正常返回 `WRONG_NODE_REACHED`。
+- **V5**：并发 `release_all` **3/3 `CANCELLED`**、后续边 0 派发、日志敏感串 0 次、无粘键。
+
+未覆盖：Windows / macOS 目标机、其他分辨率与缩放、真实业务应用、V3 正向。以上为当前证据边界，不据此宣称「V1–V5 全部通过」。
+
+对应的 v0.2 计划见 [roadmap.md](./roadmap.md)。
+
+---
+
 ## 未覆盖 / 待验证
 
 以下项目在 v0.1 **没有足够证据**，不要对外写成已通过：
@@ -151,8 +178,6 @@ uv run python ../firmware/test/verify_py_cpp_wire.py /tmp/fw_stdio_sim
 - 中文输入；
 - 睡眠唤醒后的自动重枚举；
 - 产品目标模型下的清晰度验收。
-
-对应的 v0.2 计划见 [roadmap.md](./roadmap.md)。
 
 ---
 
