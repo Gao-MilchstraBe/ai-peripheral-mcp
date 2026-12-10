@@ -147,6 +147,7 @@ def format_safety_transport_error(
         may_have_taken_effect=effective_may_have_taken_effect,
         release_all_attempted=exc.release_all_attempted,
         release_all_succeeded=exc.release_all_succeeded,
+        write_started=exc.write_started,
     )
 
 

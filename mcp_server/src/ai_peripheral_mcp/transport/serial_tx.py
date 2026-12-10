@@ -318,6 +318,7 @@ class SerialTransport(HidTransport):
                 ErrorCode.SERIAL_DISCONNECTED,
                 f"[SERIAL_DISCONNECTED] Failed to open serial port {self._port!r}: {exc}",
                 may_have_taken_effect=False,
+                write_started=False,
             ) from exc
         except BaseException:
             if ser is not None:
@@ -339,6 +340,7 @@ class SerialTransport(HidTransport):
                 f"[SERIAL_DISCONNECTED] Serial port {self._port!r} disconnected and reconnect failed: "
                 f"{exc.message}",
                 may_have_taken_effect=False,
+                write_started=False,
             ) from exc
 
         rel_resp = self._release_all_locked()
@@ -347,6 +349,7 @@ class SerialTransport(HidTransport):
                 ErrorCode.SERIAL_DISCONNECTED,
                 f"[SERIAL_DISCONNECTED] Serial port {self._port!r} disconnected immediately after reconnect",
                 may_have_taken_effect=False,
+                write_started=False,
             )
         return rel_resp
 
@@ -371,6 +374,7 @@ class SerialTransport(HidTransport):
                         ErrorCode.SERIAL_DISCONNECTED,
                         f"[SERIAL_DISCONNECTED] Serial port {self._port!r} disconnected during initial release_all",
                         may_have_taken_effect=False,
+                        write_started=False,
                     )
                 return
 
@@ -409,24 +413,32 @@ class SerialTransport(HidTransport):
         必须先于 ``(serial.SerialException, OSError)`` 捕获，避免把超时误判为断连。
         """
         if isinstance(exc, TransportError):
+            resolved_write_started = (
+                exc.write_started
+                if exc.write_started is not None
+                else may_have_taken_effect
+            )
             return TransportError(
                 exc.code,
                 exc.message,
                 may_have_taken_effect=exc.may_have_taken_effect or may_have_taken_effect,
                 release_all_attempted=exc.release_all_attempted,
                 release_all_succeeded=exc.release_all_succeeded,
+                write_started=resolved_write_started,
             )
         if isinstance(exc, (TimeoutError, serial.SerialTimeoutException)):
             return TransportError(
                 ErrorCode.SERIAL_TIMEOUT,
                 f"[SERIAL_TIMEOUT] Command {cmd!r} (id={req_id}) timed out: {exc}",
                 may_have_taken_effect=may_have_taken_effect,
+                write_started=may_have_taken_effect,
             )
         if isinstance(exc, (serial.SerialException, OSError)):
             return TransportError(
                 ErrorCode.SERIAL_DISCONNECTED,
                 f"[SERIAL_DISCONNECTED] Serial I/O error on command {cmd!r} (id={req_id}): {exc}",
                 may_have_taken_effect=may_have_taken_effect,
+                write_started=may_have_taken_effect,
             )
         raise exc
 
@@ -462,6 +474,7 @@ class SerialTransport(HidTransport):
                     ErrorCode.SERIAL_DISCONNECTED,
                     "[SERIAL_DISCONNECTED] Serial port is not connected",
                     may_have_taken_effect=False,
+                    write_started=False,
                 )
 
         effective_timeout = (
@@ -562,6 +575,7 @@ class SerialTransport(HidTransport):
                     f"[INVALID_JSON] Expected bytes from serial readline for {cmd!r} (id={req_id}), "
                     f"got {type(raw_line).__name__}",
                     may_have_taken_effect=True,
+                    write_started=True,
                 )
 
             raw_bytes = bytes(raw_line)
@@ -571,6 +585,7 @@ class SerialTransport(HidTransport):
                     f"[SERIAL_TIMEOUT] Waiting for response to {cmd!r} (id={req_id}) "
                     f"timed out after {effective_timeout:.3f}s",
                     may_have_taken_effect=True,
+                    write_started=True,
                 )
 
             # PySerial readline(MAX_JSONL_BYTES + 1) 在未超过长度上限却未读到 '\n' 时，表示半帧超时
@@ -580,6 +595,7 @@ class SerialTransport(HidTransport):
                     f"[SERIAL_TIMEOUT] Incomplete JSONL line before timeout for {cmd!r} "
                     f"(id={req_id}, {len(raw_bytes)} partial bytes)",
                     may_have_taken_effect=True,
+                    write_started=True,
                 )
 
             try:
@@ -590,6 +606,7 @@ class SerialTransport(HidTransport):
                     f"[{proto_exc.code.value}] Invalid response frame for {cmd!r} "
                     f"(id={req_id}): {proto_exc.message}",
                     may_have_taken_effect=True,
+                    write_started=True,
                 ) from proto_exc
 
             if resp.id == req_id:
@@ -610,6 +627,7 @@ class SerialTransport(HidTransport):
                         f"[SERIAL_TIMEOUT] Timed out waiting for {cmd!r} (id={req_id}) "
                         f"after discarding stale response id={resp.id}",
                         may_have_taken_effect=True,
+                        write_started=True,
                     )
                 try:
                     self._serial.timeout = remaining
@@ -629,6 +647,7 @@ class SerialTransport(HidTransport):
                 f"[INVALID_JSON] Mismatched response id for {cmd!r}: "
                 f"expected id={req_id}, got id={resp.id!r}",
                 may_have_taken_effect=True,
+                write_started=True,
             )
 
     def _release_all_locked(self) -> TransportResponse | None:
@@ -694,6 +713,7 @@ class SerialTransport(HidTransport):
                         release_all_succeeded=bool(
                             rel_resp is not None and rel_resp.ok
                         ),
+                        write_started=exc.write_started,
                     )
                 raise format_safety_transport_error(exc) from exc
 

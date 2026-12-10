@@ -308,6 +308,7 @@ class OpenCVCapture(ScreenCapture):
         self._healthy = False
         self._session_gen = 0
         self._grab_count = 0
+        self._last_grab_monotonic: float | None = None
         self._frame_width: int | None = None
         self._frame_height: int | None = None
         self._frame_fourcc_readback: str | None = None
@@ -380,6 +381,7 @@ class OpenCVCapture(ScreenCapture):
             self._started = False
             self._healthy = False
             self._grab_count = 0
+            self._last_grab_monotonic = None
             self._frame_width = None
             self._frame_height = None
             self._frame_fourcc_readback = None
@@ -536,6 +538,7 @@ class OpenCVCapture(ScreenCapture):
                         f"UVC capture device at index {self._device_index} opened "
                         "but initial grab() failed (no video signal or non-capture V4L2 node)"
                     )
+                init_grab_monotonic = time.monotonic()
                 init_w, init_h = _probe_capture_dimensions(cap)
                 init_fourcc = _probe_capture_fourcc(cap)
                 negotiation_note = self._evaluate_negotiation(
@@ -576,6 +579,7 @@ class OpenCVCapture(ScreenCapture):
                 self._healthy = True
                 self._session_gen += 1
                 self._grab_count = 1
+                self._last_grab_monotonic = init_grab_monotonic
                 self._frame_width = init_w
                 self._frame_height = init_h
                 self._frame_fourcc_readback = init_fourcc
@@ -641,6 +645,7 @@ class OpenCVCapture(ScreenCapture):
                                 return
                             if grab_ok:
                                 self._grab_count += 1
+                                self._last_grab_monotonic = now
                                 self._healthy = True
                                 self._last_error = ""
                             else:
@@ -910,13 +915,17 @@ class OpenCVCapture(ScreenCapture):
                         f"UVC device {self._device_index} returned non-positive dimensions {width}x{height}"
                     )
                 frame_copy = frame.copy()
-                captured_monotonic = time.monotonic()
                 with self._state_lock:
                     if self._session is session:
                         self._frame_width = width
                         self._frame_height = height
                     session_gen = self._session_gen
                     grab_seq = self._grab_count
+                    captured_monotonic = (
+                        self._last_grab_monotonic
+                        if self._last_grab_monotonic is not None
+                        else time.monotonic()
+                    )
                 return CapturedFrame(
                     frame=frame_copy,
                     session_gen=session_gen,
@@ -938,13 +947,17 @@ class OpenCVCapture(ScreenCapture):
                 ):
                     width_hint, height_hint = size[0], size[1]
             copied = frame.copy() if hasattr(frame, "copy") else frame
-            captured_monotonic = time.monotonic()
             with self._state_lock:
                 if self._session is session and width_hint is not None and height_hint is not None:
                     self._frame_width = width_hint
                     self._frame_height = height_hint
                 session_gen = self._session_gen
                 grab_seq = self._grab_count
+                captured_monotonic = (
+                    self._last_grab_monotonic
+                    if self._last_grab_monotonic is not None
+                    else time.monotonic()
+                )
             return CapturedFrame(
                 frame=copied,
                 session_gen=session_gen,

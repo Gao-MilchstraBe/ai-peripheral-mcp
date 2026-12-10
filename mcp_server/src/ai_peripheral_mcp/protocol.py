@@ -88,6 +88,7 @@ class TransportError(RuntimeError):
         may_have_taken_effect: bool = False,
         release_all_attempted: bool = False,
         release_all_succeeded: bool | None = None,
+        write_started: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -95,6 +96,7 @@ class TransportError(RuntimeError):
         self.may_have_taken_effect = may_have_taken_effect
         self.release_all_attempted = release_all_attempted
         self.release_all_succeeded = release_all_succeeded
+        self.write_started = write_started
 
 
 @dataclass(frozen=True)

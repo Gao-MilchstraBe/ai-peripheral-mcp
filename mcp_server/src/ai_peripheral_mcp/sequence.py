@@ -511,6 +511,7 @@ def run_wait_for_condition(
     stop_event: threading.Event | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] | None = None,
+    max_frame_age_s: float | None = None,
 ) -> WaitResult:
     """在单调截止时间与取消标志约束下轮询采集帧并验证视觉条件。"""
     t_start = clock()
@@ -562,6 +563,22 @@ def run_wait_for_condition(
     last_frame: CapturedFrame | None = None
     last_match: TemplateMatchResult | None = None
     last_diff: RegionDiffResult | None = None
+    saw_stale_frame = False
+    last_stale_age_s: float | None = None
+
+    def _can_accept_match(frame: CapturedFrame) -> bool:
+        nonlocal saw_stale_frame, last_stale_age_s
+        if max_frame_age_s is None:
+            return True
+        now_post = clock()
+        age_post = now_post - frame.captured_monotonic
+        if age_post > max_frame_age_s:
+            saw_stale_frame = True
+            last_stale_age_s = age_post
+            return False
+        if now_post >= effective_deadline - _CLEANUP_RESERVE_S:
+            return False
+        return True
 
     while True:
         if stop_event is not None and stop_event.is_set():
@@ -579,7 +596,7 @@ def run_wait_for_condition(
             )
 
         now = clock()
-        if now >= effective_deadline and samples > 0:
+        if now >= effective_deadline and (samples > 0 or max_frame_age_s is not None):
             break
 
         try:
@@ -597,6 +614,31 @@ def run_wait_for_condition(
                 diff=last_diff,
                 last_frame=last_frame,
             )
+
+        if max_frame_age_s is not None:
+            pre_age = clock() - current.captured_monotonic
+            if pre_age > max_frame_age_s:
+                saw_stale_frame = True
+                last_stale_age_s = pre_age
+                last_frame = current
+                remaining_s = effective_deadline - clock()
+                if remaining_s <= 0.0:
+                    break
+                sleep_dt = min(spec.poll_ms / 1000.0, remaining_s)
+                if _sleep_interruptibly(sleep_dt, stop_event, sleep_fn):
+                    return WaitResult(
+                        ok=False,
+                        status="cancelled",
+                        mode=spec.mode,
+                        elapsed_ms=(clock() - t_start) * 1000.0,
+                        samples=samples,
+                        detail="Wait cancelled during polling",
+                        error_code="CANCELLED",
+                        match=last_match,
+                        diff=last_diff,
+                        last_frame=last_frame,
+                    )
+                continue
 
         seq_token = (current.session_gen, current.grab_seq)
         is_repeated_seq = (last_seen_seq is not None and seq_token == last_seen_seq) or (
@@ -621,7 +663,7 @@ def run_wait_for_condition(
                             region=spec.region,
                             pixel_diff_threshold=spec.pixel_diff_threshold,
                         )
-                        if last_diff.changed_ratio >= spec.min_changed_ratio:
+                        if last_diff.changed_ratio >= spec.min_changed_ratio and _can_accept_match(current):
                             return WaitResult(
                                 ok=True,
                                 status="satisfied",
@@ -675,6 +717,7 @@ def run_wait_for_condition(
                             if (
                                 stable_count >= spec.stable_frames
                                 and stable_elapsed_ms >= spec.stable_ms
+                                and _can_accept_match(current)
                             ):
                                 return WaitResult(
                                     ok=True,
@@ -702,7 +745,11 @@ def run_wait_for_condition(
                         threshold=spec.threshold,
                         ambiguity_margin=spec.ambiguity_margin,
                     )
-                    if spec.mode == "template_present" and last_match.status == "found":
+                    if (
+                        spec.mode == "template_present"
+                        and last_match.status == "found"
+                        and _can_accept_match(current)
+                    ):
                         return WaitResult(
                             ok=True,
                             status="satisfied",
@@ -716,7 +763,11 @@ def run_wait_for_condition(
                             match=last_match,
                             last_frame=current,
                         )
-                    if spec.mode == "template_absent" and last_match.status == "not_found":
+                    if (
+                        spec.mode == "template_absent"
+                        and last_match.status == "not_found"
+                        and _can_accept_match(current)
+                    ):
                         return WaitResult(
                             ok=True,
                             status="satisfied",
@@ -775,6 +826,28 @@ def run_wait_for_condition(
                 diff=last_diff,
                 last_frame=last_frame,
             )
+
+    if max_frame_age_s is not None and saw_stale_frame:
+        age_txt = (
+            f"{last_stale_age_s:.3f}s"
+            if last_stale_age_s is not None
+            else f">{max_frame_age_s:.3f}s"
+        )
+        return WaitResult(
+            ok=False,
+            status="error",
+            mode=spec.mode,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail=(
+                f"Matched/polled frame age {age_txt} exceeded limit "
+                f"{max_frame_age_s:.3f}s while waiting for {spec.mode}"
+            ),
+            error_code="STALE_MATCH_FRAME",
+            match=last_match,
+            diff=last_diff,
+            last_frame=last_frame,
+        )
 
     if last_match is not None and last_match.status == "ambiguous":
         err_code = "TEMPLATE_AMBIGUOUS"
@@ -841,6 +914,7 @@ class SequenceOutcome:
     release_all_attempted: bool = False
     release_all_succeeded: bool | None = None
     last_frame: CapturedFrame | None = None
+    entry_failure: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1110,6 +1184,7 @@ def _send_checked_hid(
             code,
             f"[{code.value}] {base_msg}",
             may_have_taken_effect=may_affect,
+            write_started=True,
         )
     return resp
 
@@ -1133,6 +1208,7 @@ def execute_sequence(
         tuple[str, str] | None,
     ]
     | None = None,
+    verify_max_frame_age_s: float | None = None,
 ) -> SequenceOutcome:
     """在单调截止时间与防重发语义下顺序执行预校验步骤。"""
     t0 = started_monotonic if started_monotonic is not None else clock()
@@ -1164,6 +1240,7 @@ def execute_sequence(
         exc: TransportError | None = None,
         need_release: bool = False,
         frame: CapturedFrame | None = None,
+        entry_failure: bool = False,
     ) -> SequenceOutcome:
         rel_attempted = False
         rel_succeeded: bool | None = None
@@ -1190,9 +1267,12 @@ def execute_sequence(
             release_all_attempted=rel_attempted,
             release_all_succeeded=rel_succeeded,
             last_frame=diag_frame,
+            entry_failure=entry_failure,
         )
 
-    def _check_dispatch_gate(step_idx: int) -> tuple[bool, SequenceOutcome | None]:
+    def _check_dispatch_gate(
+        step_idx: int, *, entry_failure: bool = False
+    ) -> tuple[bool, SequenceOutcome | None]:
         if stop_event is not None and stop_event.is_set():
             return (
                 False,
@@ -1202,6 +1282,7 @@ def execute_sequence(
                     error_code="CANCELLED",
                     message="Sequence cancelled before dispatching step",
                     need_release=False,
+                    entry_failure=entry_failure,
                 ),
             )
         remaining = deadline - clock()
@@ -1214,6 +1295,7 @@ def execute_sequence(
                     error_code="SEQUENCE_TIMEOUT",
                     message=f"Sequence exceeded time budget ({max_duration_s:.2f}s)",
                     need_release=False,
+                    entry_failure=entry_failure,
                 ),
             )
         return (True, None)
@@ -1221,7 +1303,7 @@ def execute_sequence(
     # 入口前置环境检查（若包含任何 HID 动作则校验 usb_mounted，若包含分辨率敏感动作则锁定分辨率）
     has_hid = any(s.action in HID_ACTIONS for s in steps)
     if has_hid:
-        ok_gate, gate_err = _check_dispatch_gate(0)
+        ok_gate, gate_err = _check_dispatch_gate(0, entry_failure=True)
         if not ok_gate:
             assert gate_err is not None
             return gate_err
@@ -1236,6 +1318,7 @@ def execute_sequence(
                     f"(connected={tx_status.connected}, usb_mounted={tx_status.usb_mounted})"
                 ),
                 may_have_taken_effect=False,
+                entry_failure=True,
             )
 
     if locked_resolution is not None:
@@ -1256,6 +1339,7 @@ def execute_sequence(
                         f"expected {locked_resolution[0]}x{locked_resolution[1]}"
                     ),
                     frame=init_frame,
+                    entry_failure=True,
                 )
         except Exception as exc:
             return _fail(
@@ -1263,6 +1347,7 @@ def execute_sequence(
                 step_idx=0,
                 error_code="CAPTURE_ERROR",
                 message=f"Failed to probe initial capture frame: {exc}",
+                entry_failure=True,
             )
 
     for step in steps:
@@ -1314,6 +1399,7 @@ def execute_sequence(
                 stop_event=stop_event,
                 clock=clock,
                 sleep_fn=sleep_fn,
+                max_frame_age_s=verify_max_frame_age_s,
             )
             if wres.last_frame is not None:
                 last_frame = wres.last_frame
@@ -1414,6 +1500,7 @@ def execute_sequence(
                                     may_have_taken_effect=True,
                                     release_all_attempted=exc.release_all_attempted,
                                     release_all_succeeded=exc.release_all_succeeded,
+                                    write_started=exc.write_started,
                                 )
                             raise exc
                         sent_chunks += 1
@@ -1624,6 +1711,18 @@ def execute_sequence(
                         message=val_msg,
                         frame=match_frame,
                     )
+                post_val_age = clock() - match_frame.captured_monotonic
+                if post_val_age > max_frame_age_s:
+                    return _fail(
+                        status="error",
+                        step_idx=step.index,
+                        error_code="STALE_MATCH_FRAME",
+                        message=(
+                            f"Matched frame age {post_val_age:.3f}s exceeds limit "
+                            f"{max_frame_age_s:.3f}s after pre-click validation"
+                        ),
+                        frame=match_frame,
+                    )
 
             # 若动作带 verify 且刚发生过停泊/匹配，将最新基线更新为紧邻点击前的状态
             if step.verify is not None:
@@ -1675,6 +1774,7 @@ def execute_sequence(
                 stop_event=stop_event,
                 clock=clock,
                 sleep_fn=sleep_fn,
+                max_frame_age_s=verify_max_frame_age_s,
             )
             if vres.last_frame is not None:
                 last_frame = vres.last_frame

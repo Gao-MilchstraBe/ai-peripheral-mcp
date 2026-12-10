@@ -51,6 +51,7 @@ from ai_peripheral_mcp.protocol import (
     ProtocolError,
     TransportError,
     TransportResponse,
+    norm_to_hid,
     region_to_pixel_box,
     validate_region,
 )
@@ -80,6 +81,7 @@ from ai_peripheral_mcp.vision import (
     decode_template_bytes,
     encode_template_png,
     match_template,
+    pixel_to_norm,
 )
 
 SCHEMA_VERSION = 1
@@ -3436,6 +3438,8 @@ def wait_for_node_state(
     samples = 0
     poll_attempts = 0
     matched_after_deadline = False
+    saw_stale_frame = False
+    last_stale_age_s: float | None = None
 
     while True:
         if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
@@ -3460,6 +3464,19 @@ def wait_for_node_state(
             current = capture.get_latest_frame_meta()
             current_bgr = frame_to_bgr_array(current.frame)
         except Exception as exc:
+            if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+                return NodeWaitResult(
+                    ok=False,
+                    status="cancelled",
+                    target_node=target_node.node_id,
+                    elapsed_ms=(clock() - t_start) * 1000.0,
+                    samples=samples,
+                    detail="Node state wait cancelled during capture",
+                    error_code="CANCELLED",
+                    evaluation=last_eval,
+                    last_frame=last_frame,
+                    may_have_taken_effect=False,
+                )
             return NodeWaitResult(
                 ok=False,
                 status="error",
@@ -3499,6 +3516,9 @@ def wait_for_node_state(
 
         seq_token = (current.session_gen, current.grab_seq)
         frame_age = clock() - current.captured_monotonic
+        if frame_age > valid_max_age:
+            saw_stale_frame = True
+            last_stale_age_s = frame_age
         if seq_token > high_water_seq:
             high_water_seq = seq_token
             if frame_age <= valid_max_age:
@@ -3563,6 +3583,8 @@ def wait_for_node_state(
                             last_frame=current,
                             may_have_taken_effect=False,
                         )
+                    saw_stale_frame = True
+                    last_stale_age_s = post_eval_age
 
         remaining_s = effective_deadline - clock()
         if remaining_s <= _DEADLINE_EPSILON_S:
@@ -3587,7 +3609,57 @@ def wait_for_node_state(
 
     elapsed_ms = (clock() - t_start) * 1000.0
 
-    if matched_after_deadline or poll_attempts == 0:
+    # P1-A：先检查急停事件/代次；若总截止已过，绝不发起额外诊断抓帧，也不报告 WRONG_NODE_REACHED
+    if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+        return NodeWaitResult(
+            ok=False,
+            status="cancelled",
+            target_node=target_node.node_id,
+            elapsed_ms=elapsed_ms,
+            samples=samples,
+            detail="Node state wait cancelled at deadline",
+            error_code="CANCELLED",
+            evaluation=last_eval,
+            last_frame=last_frame,
+            may_have_taken_effect=False,
+        )
+
+    overall_deadline_expired = (
+        deadline_monotonic is not None
+        and (deadline_monotonic - clock()) <= _DEADLINE_EPSILON_S
+    )
+    if matched_after_deadline or poll_attempts == 0 or overall_deadline_expired:
+        if samples == 0 and saw_stale_frame:
+            stale_age = (
+                last_stale_age_s
+                if last_stale_age_s is not None
+                else (
+                    clock() - last_frame.captured_monotonic
+                    if last_frame is not None
+                    else valid_max_age
+                )
+            )
+            return NodeWaitResult(
+                ok=False,
+                status="error",
+                target_node=target_node.node_id,
+                elapsed_ms=elapsed_ms,
+                samples=samples,
+                detail=(
+                    f"Polled frame age {stale_age:.3f}s exceeds max_frame_age_s="
+                    f"{valid_max_age:.3f}s before deadline while waiting for "
+                    f"{target_node.node_id!r}"
+                ),
+                error_code=MapErrorCode.STALE_MATCH_FRAME.value,
+                evaluation=last_eval,
+                last_frame=last_frame,
+                diagnostics={
+                    "expected_node": target_node.node_id,
+                    "frame_age_s": round(stale_age, 4),
+                    "max_frame_age_s": valid_max_age,
+                },
+                may_have_taken_effect=False,
+            )
         return NodeWaitResult(
             ok=False,
             status="timeout",
@@ -3604,16 +3676,29 @@ def wait_for_node_state(
             may_have_taken_effect=False,
         )
 
-    # 超时诊断必须重新抓取并检验尺寸与年龄；超龄绝不得用于 WRONG_NODE_REACHED 诊断
+    # 仅在剩余总预算 > 0 时发起超时诊断抓帧；抓帧与匹配后均再次校验急停与总截止
     try:
         diag_frame = capture.get_latest_frame_meta()
         diag_bgr = frame_to_bgr_array(diag_frame.frame)
     except Exception as exc:
+        if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+            return NodeWaitResult(
+                ok=False,
+                status="cancelled",
+                target_node=target_node.node_id,
+                elapsed_ms=(clock() - t_start) * 1000.0,
+                samples=samples,
+                detail="Node state wait cancelled during timeout diagnosis capture",
+                error_code="CANCELLED",
+                evaluation=last_eval,
+                last_frame=last_frame,
+                may_have_taken_effect=False,
+            )
         return NodeWaitResult(
             ok=False,
             status="error",
             target_node=target_node.node_id,
-            elapsed_ms=elapsed_ms,
+            elapsed_ms=(clock() - t_start) * 1000.0,
             samples=samples,
             detail=(
                 f"Capture error during timeout diagnosis for node "
@@ -3625,13 +3710,46 @@ def wait_for_node_state(
             may_have_taken_effect=False,
         )
 
+    if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+        return NodeWaitResult(
+            ok=False,
+            status="cancelled",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail="Node state wait cancelled after diagnosis capture",
+            error_code="CANCELLED",
+            evaluation=last_eval,
+            last_frame=diag_frame,
+            may_have_taken_effect=False,
+        )
+    if (
+        deadline_monotonic is not None
+        and (deadline_monotonic - clock()) <= _DEADLINE_EPSILON_S
+    ):
+        return NodeWaitResult(
+            ok=False,
+            status="timeout",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail=(
+                f"Deadline exceeded during timeout diagnosis capture for node "
+                f"{target_node.node_id!r}"
+            ),
+            error_code="SEQUENCE_TIMEOUT",
+            evaluation=last_eval,
+            last_frame=diag_frame,
+            may_have_taken_effect=False,
+        )
+
     diag_res = (int(diag_bgr.shape[1]), int(diag_bgr.shape[0]))
     if diag_res != resolved_res:
         return NodeWaitResult(
             ok=False,
             status="error",
             target_node=target_node.node_id,
-            elapsed_ms=elapsed_ms,
+            elapsed_ms=(clock() - t_start) * 1000.0,
             samples=samples,
             detail=(
                 f"Frame resolution changed to {diag_res[0]}x{diag_res[1]} "
@@ -3654,7 +3772,7 @@ def wait_for_node_state(
             ok=False,
             status="error",
             target_node=target_node.node_id,
-            elapsed_ms=elapsed_ms,
+            elapsed_ms=(clock() - t_start) * 1000.0,
             samples=samples,
             detail=(
                 f"Diagnosis frame age {diag_age:.3f}s exceeds max_frame_age_s="
@@ -3677,7 +3795,7 @@ def wait_for_node_state(
             ok=False,
             status="timeout",
             target_node=target_node.node_id,
-            elapsed_ms=elapsed_ms,
+            elapsed_ms=(clock() - t_start) * 1000.0,
             samples=samples,
             detail=(
                 f"Timed out after {elapsed_ms:.1f}ms waiting for node "
@@ -3709,7 +3827,7 @@ def wait_for_node_state(
                 ok=False,
                 status="error",
                 target_node=target_node.node_id,
-                elapsed_ms=elapsed_ms,
+                elapsed_ms=(clock() - t_start) * 1000.0,
                 samples=samples,
                 detail=exc.message,
                 error_code=err_code,
@@ -3717,6 +3835,39 @@ def wait_for_node_state(
                 last_frame=diag_frame,
                 may_have_taken_effect=False,
             )
+
+    if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+        return NodeWaitResult(
+            ok=False,
+            status="cancelled",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail="Node state wait cancelled during timeout diagnosis",
+            error_code="CANCELLED",
+            evaluation=last_eval,
+            last_frame=diag_frame,
+            may_have_taken_effect=False,
+        )
+    if (
+        deadline_monotonic is not None
+        and (deadline_monotonic - clock()) <= _DEADLINE_EPSILON_S
+    ):
+        return NodeWaitResult(
+            ok=False,
+            status="timeout",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail=(
+                f"Deadline exceeded during timeout diagnosis matching for node "
+                f"{target_node.node_id!r}"
+            ),
+            error_code="SEQUENCE_TIMEOUT",
+            evaluation=last_eval,
+            last_frame=diag_frame,
+            may_have_taken_effect=False,
+        )
 
     diag_target_eval = (
         detection.evaluations.get(target_node.node_id)
@@ -3809,6 +3960,7 @@ class _GuardedCapture(ScreenCapture):
         self.abort_frame: CapturedFrame | None = None
         self.abort_diagnostics: dict[str, Any] = {}
         self.last_valid_frame: CapturedFrame | None = None
+        self.max_seen_seq: tuple[int, int] | None = None
 
     def record_abort(
         self,
@@ -3897,16 +4049,20 @@ class _GuardedCapture(ScreenCapture):
             )
             raise RuntimeError(msg)
         self.last_valid_frame = frame
+        seen_seq = (frame.session_gen, frame.grab_seq)
+        if self.max_seen_seq is None or seen_seq > self.max_seen_seq:
+            self.max_seen_seq = seen_seq
         return frame
 
 
 class _GuardedHidTransport(HidTransport):
-    """在每次业务 ``send_command`` 前后实施取消/代次/截止时间/分辨率/帧年龄守卫并统计实际写出数。
+    """在每次业务 ``send_command`` 前后实施取消/代次/截止时间/分辨率/帧年龄/不可逆校验并统计实际写出数。
 
     - 不拦截或改变 ``status()`` 与 ``release_all_best_effort()``；
     - ``ping`` / ``release_all`` 不计入 ``business_commands_sent``；
     - 凡 ``inner.send_command`` 正常返回（无论 ``resp.ok`` 真假）均计为已写出业务命令；
-    - ``TransportError`` 仅在 ``exc.may_have_taken_effect is True`` 时计入，写前拒绝不计入。
+    - ``TransportError`` 计数遵循 ``write_started``（True 计入，False 绝不计入，None 时回退到 ``may_have_taken_effect is True``）；
+    - 回执后基线只接受严格新于 ``pre_dispatch_seq`` 与边级高水位且捕获时间不早于回执的新帧。
     """
 
     def __init__(
@@ -3921,6 +4077,7 @@ class _GuardedHidTransport(HidTransport):
         expected_stop_generation: int | None,
         stop_generation_getter: Callable[[], int] | None,
         clock: Callable[[], float],
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         self._inner = inner
         self._capture = capture
@@ -3931,10 +4088,17 @@ class _GuardedHidTransport(HidTransport):
         self._expected_stop_generation = expected_stop_generation
         self._stop_generation_getter = stop_generation_getter
         self._clock = clock
+        self._sleep_fn = sleep_fn
         self.business_commands_sent = 0
         self.transport_may_have_taken_effect = False
         self.last_post_cmd_frame: CapturedFrame | None = None
         self._pending_match_frame: CapturedFrame | None = None
+        self._pre_dispatch_validator: (
+            Callable[[str, dict[str, Any] | None, CapturedFrame], tuple[str, str] | None]
+            | None
+        ) = None
+        self._edge_high_water_seq: tuple[int, int] | None = None
+        self.pre_dispatch_aborted = False
         self.abort_reason: str | None = None
         self.abort_message: str | None = None
         self.abort_frame: CapturedFrame | None = None
@@ -3956,12 +4120,30 @@ class _GuardedHidTransport(HidTransport):
         self.abort_diagnostics = dict(diagnostics) if diagnostics else {}
 
     def clear_edge_state(self) -> None:
-        """只清理边内基线与待点击匹配帧，绝不清除运行级粘性 abort。"""
+        """只清理边内基线、高水位与不可逆校验器，绝不清除运行级粘性 abort。"""
         self.last_post_cmd_frame = None
         self._pending_match_frame = None
+        self._pre_dispatch_validator = None
+        self._edge_high_water_seq = None
+        self.pre_dispatch_aborted = False
+
+    def observe_seq(self, seq: tuple[int, int]) -> None:
+        if self._edge_high_water_seq is None or seq > self._edge_high_water_seq:
+            self._edge_high_water_seq = seq
 
     def set_pending_match_frame(self, frame: CapturedFrame | None) -> None:
         self._pending_match_frame = frame
+        if frame is not None:
+            self.observe_seq((frame.session_gen, frame.grab_seq))
+
+    def set_pre_dispatch_validator(
+        self,
+        validator: Callable[
+            [str, dict[str, Any] | None, CapturedFrame], tuple[str, str] | None
+        ]
+        | None,
+    ) -> None:
+        self._pre_dispatch_validator = validator
 
     def connect(self) -> None:
         self._inner.connect()
@@ -3975,12 +4157,27 @@ class _GuardedHidTransport(HidTransport):
     def release_all_best_effort(self) -> TransportResponse | None:
         return self._inner.release_all_best_effort()
 
-    def _check_pre_dispatch_guards(self) -> None:
+    def _raise_pre_dispatch_abort(
+        self,
+        message: str,
+        *,
+        cause: Exception | None = None,
+    ) -> Any:
+        self.pre_dispatch_aborted = True
+        exc = TransportError(
+            ErrorCode.INVALID_ARG,
+            message,
+            may_have_taken_effect=False,
+            write_started=False,
+        )
+        if cause is not None:
+            raise exc from cause
+        raise exc
+
+    def _check_pre_dispatch_guards(self) -> float:
         if self.abort_reason is not None:
-            raise TransportError(
-                ErrorCode.INVALID_ARG,
-                self.abort_message or f"Aborted: {self.abort_reason}",
-                may_have_taken_effect=False,
+            self._raise_pre_dispatch_abort(
+                self.abort_message or f"Aborted: {self.abort_reason}"
             )
         if self._capture.abort_reason is not None:
             self.record_abort(
@@ -3989,10 +4186,8 @@ class _GuardedHidTransport(HidTransport):
                 frame=self._capture.abort_frame,
                 diagnostics=self._capture.abort_diagnostics,
             )
-            raise TransportError(
-                ErrorCode.INVALID_ARG,
-                self.abort_message or "Capture guard aborted",
-                may_have_taken_effect=False,
+            self._raise_pre_dispatch_abort(
+                self.abort_message or "Capture guard aborted"
             )
         if _is_stop_triggered(
             self._stop_event,
@@ -4002,21 +4197,24 @@ class _GuardedHidTransport(HidTransport):
             self.record_abort(
                 "CANCELLED", "Map run cancelled before dispatching HID command"
             )
-            raise TransportError(
-                ErrorCode.INVALID_ARG,
-                self.abort_message or "Map run cancelled",
-                may_have_taken_effect=False,
+            self._raise_pre_dispatch_abort(
+                self.abort_message or "Map run cancelled"
             )
-        if self._deadline_monotonic - self._clock() <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S:
+        remaining_s = (
+            self._deadline_monotonic
+            - self._clock()
+            - _CLEANUP_RESERVE_S
+            - _DEADLINE_EPSILON_S
+        )
+        if remaining_s <= 0.0:
             self.record_abort(
                 "SEQUENCE_TIMEOUT",
                 "Map run deadline reached before dispatching HID command",
             )
-            raise TransportError(
-                ErrorCode.INVALID_ARG,
-                self.abort_message or "Map run deadline reached",
-                may_have_taken_effect=False,
+            self._raise_pre_dispatch_abort(
+                self.abort_message or "Map run deadline reached"
             )
+        return remaining_s
 
     def send_command(
         self,
@@ -4035,6 +4233,8 @@ class _GuardedHidTransport(HidTransport):
         self._check_pre_dispatch_guards()
 
         pre_probe_frame = self._capture.last_valid_frame
+        if self._capture.max_seen_seq is not None:
+            self.observe_seq(self._capture.max_seen_seq)
         t_before_probe = self._clock()
         pre_probe_was_fresh = (
             pre_probe_frame is not None
@@ -4043,7 +4243,7 @@ class _GuardedHidTransport(HidTransport):
         )
 
         try:
-            self._capture.get_latest_frame_meta()
+            probe_frame = self._capture.get_latest_frame_meta()
         except Exception as exc:
             if self._capture.abort_reason is not None:
                 self.record_abort(
@@ -4057,29 +4257,111 @@ class _GuardedHidTransport(HidTransport):
                     "CAPTURE_ERROR",
                     f"Failed to probe capture before HID dispatch: {exc}",
                 )
-            raise TransportError(
-                ErrorCode.INVALID_ARG,
-                self.abort_message or str(exc),
-                may_have_taken_effect=False,
-            ) from exc
+            self._raise_pre_dispatch_abort(
+                self.abort_message or str(exc), cause=exc
+            )
+
+        pre_dispatch_seq = (probe_frame.session_gen, probe_frame.grab_seq)
+        self.observe_seq(pre_dispatch_seq)
 
         # 派发线性化点前复检：覆盖 probe 期间发生的急停事件/代次推进、deadline 耗尽、
-        # 粘性分辨率/抓帧异常，以及 probe 耗时导致已匹配点击帧超龄的情况。
+        # 粘性分辨率/抓帧异常、已匹配点击帧超龄以及不可逆最终 probe 帧校验。
         # 此检查通过后立即调用 inner.send_command（绝不持 control_lock 以防与 release_all 死锁）；
         # 检查后到串口写出之间的极窄窗口属在途命令，由 execute_sequence 的有界等待与释放收尾；
         # PR3 须保证急停先置位事件并推进代次再等待 hid_exec_lock。
-        self._check_pre_dispatch_guards()
+        remaining_s = self._check_pre_dispatch_guards()
 
-        if cmd == "click":
-            watched_frame = pending_match if pending_match is not None else (
-                pre_probe_frame if pre_probe_was_fresh else None
-            )
-            if watched_frame is not None:
+        watched_frame = (
+            pending_match
+            if pending_match is not None
+            else (pre_probe_frame if pre_probe_was_fresh else None)
+        )
+        if cmd == "click" and watched_frame is not None:
+            watched_age = self._clock() - watched_frame.captured_monotonic
+            if watched_age > self._max_frame_age_s:
+                msg = (
+                    f"Matched frame age {watched_age:.3f}s exceeds limit "
+                    f"{self._max_frame_age_s:.3f}s after pre-dispatch probe"
+                )
+                self._capture.record_abort(
+                    MapErrorCode.STALE_MATCH_FRAME.value,
+                    msg,
+                    frame=watched_frame,
+                    diagnostics={
+                        "frame_age_s": round(watched_age, 4),
+                        "max_frame_age_s": self._max_frame_age_s,
+                    },
+                )
+                self.record_abort(
+                    MapErrorCode.STALE_MATCH_FRAME.value,
+                    msg,
+                    frame=watched_frame,
+                    diagnostics={
+                        "frame_age_s": round(watched_age, 4),
+                        "max_frame_age_s": self._max_frame_age_s,
+                    },
+                )
+                self._raise_pre_dispatch_abort(msg)
+
+        # P0-A：不可逆点击的最终 probe 帧节点+锚点+精确 HID 坐标校验
+        if self._pre_dispatch_validator is not None:
+            try:
+                val_err = self._pre_dispatch_validator(cmd, params, probe_frame)
+            except Exception as exc:
+                msg = f"Pre-dispatch validation raised an error: {exc}"
+                self.record_abort(
+                    MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                    msg,
+                    frame=probe_frame,
+                )
+                self._raise_pre_dispatch_abort(msg, cause=exc)
+            if val_err is not None:
+                if (
+                    isinstance(val_err, tuple)
+                    and len(val_err) == 2
+                    and isinstance(val_err[0], str)
+                    and isinstance(val_err[1], str)
+                ):
+                    val_code, val_msg = val_err
+                else:
+                    val_code = MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value
+                    val_msg = f"Pre-dispatch validation rejected command: {val_err!r}"
+                self.record_abort(val_code, val_msg, frame=probe_frame)
+                self._raise_pre_dispatch_abort(val_msg)
+
+            # 校验耗时后再次复检取消、截止时间与 probe/match 帧新鲜度
+            remaining_s = self._check_pre_dispatch_guards()
+            probe_age = self._clock() - probe_frame.captured_monotonic
+            if probe_age > self._max_frame_age_s:
+                msg = (
+                    f"Pre-dispatch probe frame age {probe_age:.3f}s exceeds limit "
+                    f"{self._max_frame_age_s:.3f}s after validation"
+                )
+                self._capture.record_abort(
+                    MapErrorCode.STALE_MATCH_FRAME.value,
+                    msg,
+                    frame=probe_frame,
+                    diagnostics={
+                        "frame_age_s": round(probe_age, 4),
+                        "max_frame_age_s": self._max_frame_age_s,
+                    },
+                )
+                self.record_abort(
+                    MapErrorCode.STALE_MATCH_FRAME.value,
+                    msg,
+                    frame=probe_frame,
+                    diagnostics={
+                        "frame_age_s": round(probe_age, 4),
+                        "max_frame_age_s": self._max_frame_age_s,
+                    },
+                )
+                self._raise_pre_dispatch_abort(msg)
+            if cmd == "click" and watched_frame is not None:
                 watched_age = self._clock() - watched_frame.captured_monotonic
                 if watched_age > self._max_frame_age_s:
                     msg = (
                         f"Matched frame age {watched_age:.3f}s exceeds limit "
-                        f"{self._max_frame_age_s:.3f}s after pre-dispatch probe"
+                        f"{self._max_frame_age_s:.3f}s after pre-dispatch validation"
                     )
                     self._capture.record_abort(
                         MapErrorCode.STALE_MATCH_FRAME.value,
@@ -4099,16 +4381,20 @@ class _GuardedHidTransport(HidTransport):
                             "max_frame_age_s": self._max_frame_age_s,
                         },
                     )
-                    raise TransportError(
-                        ErrorCode.INVALID_ARG,
-                        msg,
-                        may_have_taken_effect=False,
-                    )
+                    self._raise_pre_dispatch_abort(msg)
+
+        # P1-A：按 probe/校验后的真实剩余总预算收紧单条命令超时
+        effective_timeout_s = (
+            remaining_s if timeout_s is None else min(float(timeout_s), remaining_s)
+        )
 
         try:
-            resp = self._inner.send_command(cmd, params, timeout_s=timeout_s)
+            resp = self._inner.send_command(cmd, params, timeout_s=effective_timeout_s)
         except TransportError as exc:
-            if exc.may_have_taken_effect:
+            # P1-D：优先按 write_started 判定是否实际进入底层写出；None 时回退到 may_have_taken_effect
+            if exc.write_started is True or (
+                exc.write_started is None and exc.may_have_taken_effect is True
+            ):
                 self.business_commands_sent += 1
                 self.transport_may_have_taken_effect = True
             raise
@@ -4118,24 +4404,159 @@ class _GuardedHidTransport(HidTransport):
         if not resp.ok and resp.err == ErrorCode.USB_NOT_MOUNTED:
             self.transport_may_have_taken_effect = True
 
-        try:
-            post_frame = self._capture.get_latest_frame_meta()
-        except Exception as exc:
-            self.last_post_cmd_frame = None
-            if self._capture.abort_reason is not None:
-                self.record_abort(
-                    self._capture.abort_reason,
-                    self._capture.abort_message or str(exc),
-                    frame=self._capture.abort_frame,
-                    diagnostics=self._capture.abort_diagnostics,
-                )
+        ack_monotonic = self._clock()
+        required_seq = (
+            self._edge_high_water_seq
+            if self._edge_high_water_seq is not None
+            else pre_dispatch_seq
+        )
+        if pre_dispatch_seq > required_seq:
+            required_seq = pre_dispatch_seq
+
+        # 若设备返回 ok=False，仅立即抓取一次以记录伴随抓帧/分辨率异常（供 secondary_abort），不耗时短轮询
+        if not resp.ok:
+            try:
+                cand = self._capture.get_latest_frame_meta()
+            except Exception as exc:
+                self.last_post_cmd_frame = None
+                if self._capture.abort_reason is not None:
+                    self.record_abort(
+                        self._capture.abort_reason,
+                        self._capture.abort_message or str(exc),
+                        frame=self._capture.abort_frame,
+                        diagnostics=self._capture.abort_diagnostics,
+                    )
+                else:
+                    self.record_abort(
+                        "CAPTURE_ERROR",
+                        f"Failed to capture post-command baseline frame: {exc}",
+                    )
             else:
+                cand_seq = (cand.session_gen, cand.grab_seq)
+                if (
+                    cand_seq > required_seq
+                    and cand.captured_monotonic >= ack_monotonic - _DEADLINE_EPSILON_S
+                ):
+                    self.observe_seq(cand_seq)
+                    self.last_post_cmd_frame = cand
+                else:
+                    self.last_post_cmd_frame = None
+            return resp
+
+        # P1-B：成功回执后只接受严格新于 pre_dispatch_seq 与边级高水位且捕获时间 >= ack_monotonic 的帧
+        poll_budget_s = min(0.25, self._max_frame_age_s)
+        poll_deadline = min(
+            ack_monotonic + poll_budget_s,
+            self._deadline_monotonic - _CLEANUP_RESERVE_S,
+        )
+        post_frame: CapturedFrame | None = None
+        saw_seq_regression = False
+        saw_pre_ack_timestamp = False
+        last_rejected_frame: CapturedFrame | None = None
+
+        while True:
+            try:
+                cand = self._capture.get_latest_frame_meta()
+            except Exception as exc:
+                self.last_post_cmd_frame = None
+                if self._capture.abort_reason is not None:
+                    self.record_abort(
+                        self._capture.abort_reason,
+                        self._capture.abort_message or str(exc),
+                        frame=self._capture.abort_frame,
+                        diagnostics=self._capture.abort_diagnostics,
+                    )
+                else:
+                    self.record_abort(
+                        "CAPTURE_ERROR",
+                        f"Failed to capture post-command baseline frame: {exc}",
+                    )
+                return resp
+
+            cand_seq = (cand.session_gen, cand.grab_seq)
+            if cand_seq < required_seq:
+                saw_seq_regression = True
+                last_rejected_frame = cand
+            elif cand_seq > required_seq:
+                if cand.captured_monotonic >= ack_monotonic - _DEADLINE_EPSILON_S:
+                    post_frame = cand
+                    self.observe_seq(cand_seq)
+                    break
+                saw_pre_ack_timestamp = True
+                last_rejected_frame = cand
+                self.observe_seq(cand_seq)
+                required_seq = self._edge_high_water_seq or cand_seq
+            else:
+                last_rejected_frame = cand
+
+            if _is_stop_triggered(
+                self._stop_event,
+                self._expected_stop_generation,
+                self._stop_generation_getter,
+            ):
+                self.last_post_cmd_frame = None
                 self.record_abort(
-                    "CAPTURE_ERROR",
-                    f"Failed to capture post-command baseline frame: {exc}",
+                    "CANCELLED",
+                    "Map run cancelled while waiting for post-command baseline frame",
+                    frame=last_rejected_frame,
                 )
-        else:
+                return resp
+
+            rem_poll = poll_deadline - self._clock()
+            if rem_poll <= _DEADLINE_EPSILON_S:
+                break
+            step_s = min(0.02, rem_poll)
+            interrupted = _sleep_interruptibly(step_s, self._stop_event, self._sleep_fn)
+            if interrupted or _is_stop_triggered(
+                self._stop_event,
+                self._expected_stop_generation,
+                self._stop_generation_getter,
+            ):
+                self.last_post_cmd_frame = None
+                self.record_abort(
+                    "CANCELLED",
+                    "Map run cancelled while waiting for post-command baseline frame",
+                    frame=last_rejected_frame,
+                )
+                return resp
+
+        if post_frame is not None:
             self.last_post_cmd_frame = post_frame
+            return resp
+
+        self.last_post_cmd_frame = None
+        if saw_pre_ack_timestamp and not saw_seq_regression:
+            self.record_abort(
+                MapErrorCode.STALE_MATCH_FRAME.value,
+                (
+                    "Post-command baseline frame timestamp predates HID command "
+                    "acknowledgement; refusing to accept pre-command frame"
+                ),
+                frame=last_rejected_frame,
+                diagnostics={
+                    "reason": "post_command_baseline_predates_ack",
+                    "ack_monotonic": round(ack_monotonic, 6),
+                    "required_after_seq": list(required_seq),
+                },
+            )
+        else:
+            reason_tag = (
+                "post_command_baseline_seq_regressed"
+                if saw_seq_regression
+                else "post_command_baseline_unavailable"
+            )
+            self.record_abort(
+                "CAPTURE_ERROR",
+                (
+                    "Failed to obtain strictly monotonic post-command baseline frame "
+                    f"(reason={reason_tag}, required_after_seq={list(required_seq)})"
+                ),
+                frame=last_rejected_frame,
+                diagnostics={
+                    "reason": reason_tag,
+                    "required_after_seq": list(required_seq),
+                },
+            )
         return resp
 
 
@@ -4311,6 +4732,7 @@ def execute_map_run(
         expected_stop_generation=expected_stop_gen,
         stop_generation_getter=stop_generation_getter,
         clock=clock,
+        sleep_fn=sleep_fn,
     )
 
     def _sticky_abort() -> tuple[str, str, dict[str, Any], CapturedFrame | None] | None:
@@ -4334,7 +4756,9 @@ def execute_map_run(
 
     def _status_for_abort_code(
         code: str,
-    ) -> Literal["error", "timeout", "cancelled"]:
+    ) -> Literal["blocked", "error", "timeout", "cancelled"]:
+        if code == MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value:
+            return "blocked"
         if code == "CANCELLED":
             return "cancelled"
         if code == "SEQUENCE_TIMEOUT":
@@ -4439,6 +4863,26 @@ def execute_map_run(
                 MapErrorCode.INVALID_ARG,
                 f"Irreversible edge {irrev_edge.edge_id!r} must have exactly one "
                 "'locate_and_click' step and no text params",
+            )
+
+        irrev_clicks = compiled_edges[-1].steps[0].params.get("clicks", 1)
+        if irrev_clicks != 1:
+            return _make_failure(
+                status="blocked",
+                error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                message=(
+                    f"Irreversible edge {irrev_edge.edge_id!r} requires clicks == 1 "
+                    f"so every physical click is individually gated (got clicks={irrev_clicks!r})"
+                ),
+                failure_phase="gate",
+                blocked_edges=blocked,
+                safe_prefix_edges=safe_prefix,
+                diagnostics={
+                    "reason": "irreversible_multi_click_disallowed",
+                    "expected_clicks": 1,
+                    "configured_clicks": irrev_clicks,
+                    "policy": "Each physical click on an irreversible edge must pass an individual gate",
+                },
             )
 
         if allow_irreversible is not True:
@@ -4693,12 +5137,18 @@ def execute_map_run(
             last_frame = pre_edge_frame
 
         # 不可逆末边执行前：先用同一张新鲜帧做入口预检（避免连 park_cursor move 也误发），
-        # 同时在 execute_sequence 实际点击派发点通过 pre_click_validator 绑定到实际匹配帧。
+        # 同时在 execute_sequence 实际点击派发点通过 pre_click_validator 绑定到实际匹配帧，
+        # 并在最终派发前 probe 通过 pre_dispatch_validator 绑定节点+锚点+精确 HID 坐标。
         irrev_click_diag: dict[str, Any] = {}
         pre_click_validator: (
             Callable[[CapturedFrame, TemplateMatchResult, ValidatedStep], tuple[str, str] | None]
             | None
         ) = None
+        pre_dispatch_validator: (
+            Callable[[str, dict[str, Any] | None, CapturedFrame], tuple[str, str] | None]
+            | None
+        ) = None
+        irrev_frame_for_hw: CapturedFrame | None = None
 
         if is_irrev:
             irrev_frame = pre_edge_frame
@@ -4737,6 +5187,7 @@ def execute_map_run(
                         safe_prefix_edges=planned_edges[:edge_idx],
                     )
                 last_frame = irrev_frame
+            irrev_frame_for_hw = irrev_frame
 
             irrev_detection = detect_current_node(irrev_bgr, snapshot)
             irrev_from_eval = irrev_detection.evaluations[edge.from_node]
@@ -4959,10 +5410,177 @@ def execute_map_run(
                 guarded_transport.set_pending_match_frame(match_frame)
                 return None
 
+            def _validate_irreversible_probe_dispatch(
+                cmd_name: str,
+                cmd_params: dict[str, Any] | None,
+                probe_frame: CapturedFrame,
+                *,
+                _edge: EdgeSpec = edge,
+                _step: ValidatedStep = click_step,
+                _diag_out: dict[str, Any] = irrev_click_diag,
+            ) -> tuple[str, str] | None:
+                if cmd_name != "click":
+                    return None
+                expected_btn = _step.params["button"]
+                expected_clicks = _step.params["clicks"]
+                if (
+                    not isinstance(cmd_params, Mapping)
+                    or cmd_params.get("btn") != expected_btn
+                    or cmd_params.get("clicks") != expected_clicks
+                    or expected_clicks != 1
+                ):
+                    _diag_out.clear()
+                    _diag_out.update(
+                        {
+                            "reason": "probe_dispatch_click_params_mismatch",
+                            "expected_button": expected_btn,
+                            "expected_clicks": expected_clicks,
+                            "actual_params": dict(cmd_params)
+                            if isinstance(cmd_params, Mapping)
+                            else None,
+                        }
+                    )
+                    return (
+                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                        f"Irreversible edge {_edge.edge_id!r} click blocked: "
+                        "dispatch click params do not match gated step",
+                    )
+
+                probe_bgr = frame_to_bgr_array(probe_frame.frame)
+                probe_res = (int(probe_bgr.shape[1]), int(probe_bgr.shape[0]))
+                if probe_res != expected_resolution:
+                    msg = (
+                        f"Frame resolution changed to {probe_res[0]}x{probe_res[1]} "
+                        f"during final irreversible probe on {_edge.edge_id!r}"
+                    )
+                    guarded_capture.record_abort(
+                        MapErrorCode.RESOLUTION_CHANGED.value,
+                        msg,
+                        frame=probe_frame,
+                        diagnostics={
+                            "expected_resolution": list(expected_resolution),
+                            "actual_resolution": list(probe_res),
+                        },
+                    )
+                    return (MapErrorCode.RESOLUTION_CHANGED.value, msg)
+
+                detection = detect_current_node(probe_bgr, snapshot)
+                from_eval = detection.evaluations[_edge.from_node]
+                if (
+                    not from_eval.matched
+                    or detection.status != "matched"
+                    or detection.node_id != _edge.from_node
+                ):
+                    _diag_out.clear()
+                    _diag_out.update(
+                        {
+                            "reason": "probe_frame_from_node_mismatch",
+                            "expected_node": _edge.from_node,
+                            "observed_node": detection.node_id,
+                            "matched_nodes": list(detection.matched_nodes),
+                            "target_anchor_scores": _anchor_scores_summary(from_eval),
+                        }
+                    )
+                    return (
+                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                        f"Irreversible edge {_edge.edge_id!r} click blocked: final probe "
+                        f"frame does not uniquely match from_node {_edge.from_node!r} "
+                        f"(matched_nodes={list(detection.matched_nodes)})",
+                    )
+
+                assert _step.loaded_template is not None
+                probe_match = match_template(
+                    probe_bgr,
+                    _step.loaded_template.image_bgr,
+                    search_region=_step.params["search_region"],
+                    threshold=_step.params["threshold"],
+                    ambiguity_margin=_step.params["ambiguity_margin"],
+                )
+                if probe_match.status != "found" or probe_match.center_pixel is None:
+                    _diag_out.clear()
+                    _diag_out.update(
+                        {
+                            "reason": "probe_frame_target_anchor_not_found",
+                            "expected_node": _edge.from_node,
+                            "anchor_id": _step.params["template_id"],
+                            "match_status": probe_match.status,
+                            "score": round(probe_match.score, 5),
+                            "second_best_score": (
+                                round(probe_match.second_best_score, 5)
+                                if probe_match.second_best_score is not None
+                                else None
+                            ),
+                        }
+                    )
+                    return (
+                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                        f"Irreversible edge {_edge.edge_id!r} click blocked: final probe "
+                        f"target anchor {_step.params['template_id']!r} status="
+                        f"{probe_match.status!r}",
+                    )
+
+                probe_px = probe_match.center_pixel[0] + _step.params["offset_px_x"]
+                probe_py = probe_match.center_pixel[1] + _step.params["offset_px_y"]
+                if (
+                    probe_px < 0
+                    or probe_px >= probe_match.frame_width
+                    or probe_py < 0
+                    or probe_py >= probe_match.frame_height
+                ):
+                    _diag_out.clear()
+                    _diag_out.update(
+                        {
+                            "reason": "probe_frame_target_out_of_bounds",
+                            "probe_pixel": [probe_px, probe_py],
+                        }
+                    )
+                    return (
+                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                        f"Irreversible edge {_edge.edge_id!r} click blocked: final probe "
+                        f"target pixel ({probe_px}, {probe_py}) out of bounds",
+                    )
+
+                probe_tx, probe_ty = pixel_to_norm(
+                    probe_px,
+                    probe_py,
+                    probe_match.frame_width,
+                    probe_match.frame_height,
+                )
+                probe_hx, probe_hy = norm_to_hid(probe_tx, probe_ty)
+                if cmd_params.get("x") != probe_hx or cmd_params.get("y") != probe_hy:
+                    _diag_out.clear()
+                    _diag_out.update(
+                        {
+                            "reason": "probe_frame_click_coords_mismatch",
+                            "expected_node": _edge.from_node,
+                            "anchor_id": _step.params["template_id"],
+                            "planned_hid": [cmd_params.get("x"), cmd_params.get("y")],
+                            "probe_hid": [probe_hx, probe_hy],
+                            "probe_pixel": [probe_px, probe_py],
+                        }
+                    )
+                    return (
+                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                        f"Irreversible edge {_edge.edge_id!r} click blocked: final probe "
+                        f"target HID ({probe_hx}, {probe_hy}) differs from planned "
+                        f"({cmd_params.get('x')}, {cmd_params.get('y')})",
+                    )
+                return None
+
             pre_click_validator = _validate_irreversible_click
+            pre_dispatch_validator = _validate_irreversible_probe_dispatch
 
         cmds_before_edge = guarded_transport.business_commands_sent
         guarded_transport.clear_edge_state()
+        guarded_transport.observe_seq(
+            (pre_edge_frame.session_gen, pre_edge_frame.grab_seq)
+        )
+        if irrev_frame_for_hw is not None:
+            guarded_transport.observe_seq(
+                (irrev_frame_for_hw.session_gen, irrev_frame_for_hw.grab_seq)
+            )
+        if pre_dispatch_validator is not None:
+            guarded_transport.set_pre_dispatch_validator(pre_dispatch_validator)
 
         edge_outcome: SequenceOutcome = execute_sequence(
             list(compiled_edge.steps),
@@ -4972,6 +5590,7 @@ def execute_map_run(
             max_duration_s=effective_max_duration,
             expected_resolution=expected_resolution,
             max_frame_age_s=valid_max_frame_age,
+            verify_max_frame_age_s=valid_max_frame_age,
             stop_event=stop_event,
             release_all_fn=release_all_fn,
             clock=clock,
@@ -5009,12 +5628,24 @@ def execute_map_run(
             fail_safe_prefix: list[str] = []
 
             sticky = _sticky_abort()
-            if sticky is not None:
+            promote_sticky = sticky is not None and (
+                guarded_transport.pre_dispatch_aborted
+                or edge_outcome.error_code == "CAPTURE_ERROR"
+            )
+            if promote_sticky:
+                assert sticky is not None
                 fail_code, fail_msg, s_diag, s_frame = sticky
                 fail_diag.update(s_diag)
                 if s_frame is not None:
                     fail_frame = s_frame
-                fail_status = _status_for_abort_code(fail_code)
+                if fail_code == MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value:
+                    fail_status = "blocked"
+                    fail_phase = "gate"
+                    fail_blocked = [edge.edge_id]
+                    fail_safe_prefix = planned_edges[:edge_idx]
+                    fail_diag.update(irrev_click_diag)
+                else:
+                    fail_status = _status_for_abort_code(fail_code)
             elif edge_outcome.error_code == MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value:
                 fail_code = MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value
                 fail_status = "blocked"
@@ -5023,11 +5654,25 @@ def execute_map_run(
                 fail_blocked = [edge.edge_id]
                 fail_safe_prefix = planned_edges[:edge_idx]
                 fail_diag.update(irrev_click_diag)
+                if sticky is not None:
+                    s_code, s_msg, s_diag, _s_frame = sticky
+                    fail_diag["secondary_abort"] = {
+                        "error_code": s_code,
+                        "message": s_msg,
+                        "diagnostics": s_diag,
+                    }
             elif edge_outcome.error_code == MapErrorCode.RESOLUTION_MISMATCH.value:
                 # 入口检查已通过，之后出现尺寸不一致统一上报 RESOLUTION_CHANGED
                 fail_code = MapErrorCode.RESOLUTION_CHANGED.value
                 fail_status = "error"
                 fail_msg = edge_outcome.message or "Capture resolution changed during edge"
+                if sticky is not None:
+                    s_code, s_msg, s_diag, _s_frame = sticky
+                    fail_diag["secondary_abort"] = {
+                        "error_code": s_code,
+                        "message": s_msg,
+                        "diagnostics": s_diag,
+                    }
             else:
                 fail_code = edge_outcome.error_code or "SEQUENCE_ERROR"
                 if fail_code == "SEQUENCE_TIMEOUT":
@@ -5041,17 +5686,17 @@ def execute_map_run(
                         else "error"
                     )
                 fail_msg = edge_outcome.message or f"Edge {edge.edge_id!r} failed"
+                if sticky is not None:
+                    s_code, s_msg, s_diag, _s_frame = sticky
+                    fail_diag["secondary_abort"] = {
+                        "error_code": s_code,
+                        "message": s_msg,
+                        "diagnostics": s_diag,
+                    }
 
-            # P1-5：序列入口级错误（尚未执行任何步骤、未派发任何边内业务 HID）记为 edge_entry 且 failed_step_index=None
-            if (
-                fail_phase == "edge_steps"
-                and cmds_in_edge == 0
-                and edge_outcome.completed_steps == 0
-                and fail_code in {
-                    ErrorCode.USB_NOT_MOUNTED.value,
-                    ErrorCode.SERIAL_DISCONNECTED.value,
-                }
-            ):
+            # P2：仅由 execute_sequence 显式标记的序列入口失败归类为 edge_entry 且 failed_step_index=None；
+            # 步骤 0 内部的写前断连保持 failure_phase="edge_steps"、failed_step_index=0
+            if edge_outcome.entry_failure and fail_phase == "edge_steps":
                 fail_phase = "edge_entry"
                 fail_step_index = None
 
