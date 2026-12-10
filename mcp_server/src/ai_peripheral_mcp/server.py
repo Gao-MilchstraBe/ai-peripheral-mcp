@@ -116,6 +116,7 @@ from ai_peripheral_mcp.transport.base import (
     RELEASE_ALL_UNCONFIRMED_HINT,
     SCREENSHOT_CONFIRM_HINT,
     HidTransport,
+    TransportStatus,
     format_safety_transport_error,
 )
 from ai_peripheral_mcp.transport.mock_tx import MockTransport
@@ -944,6 +945,59 @@ def _best_effort_release_all(
     return ok
 
 
+_NON_BUSINESS_MAP_COMMANDS: frozenset[str] = frozenset({"ping", "release_all"})
+
+
+class _DispatchCountingTransport(HidTransport):
+    """``map_run`` 业务命令派发计数代理。
+
+    仅统计真正到达传输层的业务命令：``_GuardedHidTransport`` 完成写前校验后才会调用
+    ``inner.send_command``，因此正常返回即视为已写出（与 Phase 1 ``business_commands_sent``
+    语义一致）；``TransportError`` 仅在 ``may_have_taken_effect is True`` 时计入；其他未知
+    异常无法证明未写出，按可能生效保守计入。``ping`` / ``release_all`` 等清理指令不计入。
+    该计数只用于执行器异常逃逸时的效果判定，不改变任何指令内容。
+    """
+
+    def __init__(self, inner: HidTransport) -> None:
+        self._inner = inner
+        self.dispatch_attempts = 0
+        self.sent_or_maybe_sent = 0
+
+    def connect(self) -> None:
+        self._inner.connect()
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def send_command(
+        self,
+        cmd: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> TransportResponse:
+        if cmd in _NON_BUSINESS_MAP_COMMANDS:
+            return self._inner.send_command(cmd, params, timeout_s=timeout_s)
+        self.dispatch_attempts += 1
+        try:
+            resp = self._inner.send_command(cmd, params, timeout_s=timeout_s)
+        except TransportError as exc:
+            if exc.may_have_taken_effect is True:
+                self.sent_or_maybe_sent += 1
+            raise
+        except BaseException:
+            self.sent_or_maybe_sent += 1
+            raise
+        self.sent_or_maybe_sent += 1
+        return resp
+
+    def release_all_best_effort(self) -> TransportResponse | None:
+        return self._inner.release_all_best_effort()
+
+    def status(self) -> TransportStatus:
+        return self._inner.status()
+
+
 def create_server(
     settings: Settings | None = None,
     *,
@@ -1014,7 +1068,7 @@ def create_server(
             "message": _sanitize_maps_message(message),
         }
 
-    def _map_run_error(
+    def _map_run_precheck_error(
         error_code: MapErrorCode | str,
         message: str,
         *,
@@ -1022,7 +1076,7 @@ def create_server(
         edges: Any = None,
         elapsed_ms: float = 0.0,
     ) -> dict[str, Any]:
-        """构造与 ``MapRunOutcome.to_public_dict()`` 同形的预检/加载失败结果。"""
+        """构造与 ``MapRunOutcome.to_public_dict()`` 同形的预检/加载失败结果（0 HID）。"""
         code_str = (
             error_code.value if isinstance(error_code, MapErrorCode) else str(error_code)
         )
@@ -1062,33 +1116,82 @@ def create_server(
             "frame_meta": None,
         }
 
-    def _map_run_unexpected_error(
+    def _map_run_execute_error(
+        error_code: MapErrorCode | str,
+        message: str,
         *,
-        map_id: Any,
-        edges: Any,
-        elapsed_ms: float,
-        exc: BaseException,
+        map_id: Any = None,
+        edges: Any = None,
+        elapsed_ms: float = 0.0,
+        business_commands_sent: int = 0,
+        release_all_attempted: bool = False,
+        release_all_succeeded: bool | None = None,
+        exception_type: str | None = None,
+        diagnostics: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """未知执行异常采用保守效果标记：无法证明 0 HID 时不声称未生效。"""
-        payload = _map_run_error(
-            "INTERNAL_ERROR",
-            f"Unexpected map run failure ({type(exc).__name__})",
+        """执行阶段异常逃逸模板：不声称 0 HID，保守标记可能已生效。"""
+        payload = _map_run_precheck_error(
+            error_code,
+            message,
             map_id=map_id,
             edges=edges,
             elapsed_ms=elapsed_ms,
         )
+        merged_diagnostics: dict[str, Any] = {"effect_state_unknown": True}
+        if exception_type is not None:
+            merged_diagnostics["exception_type"] = exception_type
+        if diagnostics:
+            merged_diagnostics.update(diagnostics)
         payload.update(
             {
                 "failure_phase": "execute",
+                "business_commands_sent": max(0, int(business_commands_sent)),
                 "may_have_taken_effect": True,
                 "failed_step_may_have_taken_effect": True,
-                "diagnostics": {
-                    "exception_type": type(exc).__name__,
-                    "effect_state_unknown": True,
-                },
+                "release_all_attempted": release_all_attempted,
+                "release_all_succeeded": release_all_succeeded,
+                "diagnostics": merged_diagnostics,
             }
         )
+        if release_all_attempted and release_all_succeeded is False:
+            payload["message"] = (
+                f"{payload['message']}; {_RELEASE_ALL_UNCONFIRMED_GUIDANCE}"
+            )
         return payload
+
+    def _map_run_execute_exception(
+        error_code: MapErrorCode | str,
+        message: str,
+        *,
+        exc: BaseException,
+        probe: _DispatchCountingTransport,
+        op_logger: logging.Logger,
+        map_id: Any,
+        edges: Any,
+        elapsed_ms: float,
+    ) -> dict[str, Any]:
+        """处理执行器异常逃逸：已发生派发尝试时尽力补发释放，并按实际计数保守上报。"""
+        release_all_attempted = False
+        release_all_succeeded: bool | None = None
+        if probe.dispatch_attempts > 0:
+            release_all_attempted = True
+            release_all_succeeded = _best_effort_release_all(
+                active_transport,
+                op_logger,
+                phase="map_run_execute_error",
+            )
+        return _map_run_execute_error(
+            error_code,
+            message,
+            map_id=map_id,
+            edges=edges,
+            elapsed_ms=elapsed_ms,
+            business_commands_sent=probe.sent_or_maybe_sent,
+            release_all_attempted=release_all_attempted,
+            release_all_succeeded=release_all_succeeded,
+            exception_type=type(exc).__name__,
+            diagnostics={"dispatch_attempts": probe.dispatch_attempts},
+        )
 
     # 进程内地图读写锁（与 hid_exec_lock 分段获取、永不嵌套）
     maps_io_lock = threading.Lock()
@@ -2216,7 +2319,7 @@ def create_server(
         """按显式边序列执行控制地图（快照预检与门禁 0 HID、共享截止时间、支持 release_all 急停代次与失败诊断图）。"""
         t_queued = time.monotonic()
         if not isinstance(include_screenshot_on_failure, bool):
-            return _map_run_error(
+            return _map_run_precheck_error(
                 MapErrorCode.INVALID_ARG,
                 f"include_screenshot_on_failure must be a bool, got {include_screenshot_on_failure!r}",
                 map_id=map_id,
@@ -2224,7 +2327,7 @@ def create_server(
                 elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
             )
         if not isinstance(allow_irreversible, bool):
-            return _map_run_error(
+            return _map_run_precheck_error(
                 MapErrorCode.INVALID_ARG,
                 f"allow_irreversible must be a strict bool, got {allow_irreversible!r}",
                 map_id=map_id,
@@ -2239,7 +2342,7 @@ def create_server(
             with maps_io_lock:
                 snapshot = map_store.load_snapshot(map_id)
         except ControlMapError as exc:
-            return _map_run_error(
+            return _map_run_precheck_error(
                 exc.code,
                 exc.message,
                 map_id=map_id,
@@ -2247,7 +2350,7 @@ def create_server(
                 elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
             )
         except ProtocolError as exc:
-            return _map_run_error(
+            return _map_run_precheck_error(
                 exc.code.value,
                 exc.message,
                 map_id=map_id,
@@ -2255,7 +2358,7 @@ def create_server(
                 elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
             )
         except Exception as exc:
-            return _map_run_error(
+            return _map_run_precheck_error(
                 "INTERNAL_ERROR",
                 f"Failed to load map ({type(exc).__name__})",
                 map_id=map_id,
@@ -2266,7 +2369,7 @@ def create_server(
         try:
             _ensure_owned_mock_ready()
         except Exception as exc:
-            return _map_run_error(
+            return _map_run_precheck_error(
                 "INTERNAL_ERROR",
                 f"Failed to initialize map run ({type(exc).__name__})",
                 map_id=map_id,
@@ -2276,6 +2379,9 @@ def create_server(
 
         cancel_event = threading.Event()
         op_logger = _ensure_operation_logger(explicit_log_file)
+        # 计数代理只观察执行器实际派发到传输层的业务命令；异常逃逸时用于区分
+        # “静态预检 0 HID”与“执行阶段效果未知”，并保证不篡改指令内容。
+        probe = _DispatchCountingTransport(active_transport)
         with hid_exec_lock:
             nonlocal active_cancel_event
             with control_lock:
@@ -2288,7 +2394,7 @@ def create_server(
                     snapshot,
                     edges,
                     capture=active_capture,
-                    transport=active_transport,
+                    transport=probe,
                     params=params,
                     allow_irreversible=allow_irreversible,
                     confirm_irreversible_edges=confirm_irreversible_edges,
@@ -2308,27 +2414,54 @@ def create_server(
                     started_monotonic=t_queued,
                 )
             except ControlMapError as exc:
-                return _map_run_error(
+                if probe.dispatch_attempts == 0:
+                    # 执行器静态校验/路径编译抛出：尚未向传输层派发任何业务命令。
+                    return _map_run_precheck_error(
+                        exc.code,
+                        exc.message,
+                        map_id=map_id,
+                        edges=edges,
+                        elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+                    )
+                return _map_run_execute_exception(
                     exc.code,
                     exc.message,
+                    exc=exc,
+                    probe=probe,
+                    op_logger=op_logger,
                     map_id=map_id,
                     edges=edges,
                     elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
                 )
             except ProtocolError as exc:
-                return _map_run_error(
+                if probe.dispatch_attempts == 0:
+                    return _map_run_precheck_error(
+                        exc.code.value,
+                        exc.message,
+                        map_id=map_id,
+                        edges=edges,
+                        elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+                    )
+                return _map_run_execute_exception(
                     exc.code.value,
                     exc.message,
+                    exc=exc,
+                    probe=probe,
+                    op_logger=op_logger,
                     map_id=map_id,
                     edges=edges,
                     elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
                 )
             except Exception as exc:
-                return _map_run_unexpected_error(
+                return _map_run_execute_exception(
+                    "INTERNAL_ERROR",
+                    f"Unexpected map run failure ({type(exc).__name__})",
+                    exc=exc,
+                    probe=probe,
+                    op_logger=op_logger,
                     map_id=map_id,
                     edges=edges,
                     elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
-                    exc=exc,
                 )
             finally:
                 with control_lock:

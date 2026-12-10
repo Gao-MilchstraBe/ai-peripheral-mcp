@@ -24,7 +24,7 @@ uv sync --frozen
 uv run pytest -q
 ```
 
-v0.1 基线：**148 passed**；Phase 2 PR1（配置、锚点编解码、`MapStore`/编译器）后：**178 passed**；Phase 2 PR2（节点判定、等待与可逆显式边执行器）后：**212 passed**；Phase 2 PR3（MCP 四地图工具暴露、`maps_io_lock`、日志脱敏与 FastMCP `Client` Mock E2E，`tests/test_control_map_tools.py`）后：**227 passed**（原有 212 个用例保持全绿，工具数 13 → 17 且原有 13 个工具顺序与签名零改动）。
+v0.1 基线：**148 passed**；Phase 2 PR1（配置、锚点编解码、`MapStore`/编译器）后：**178 passed**；Phase 2 PR2（节点判定、等待与可逆显式边执行器）后：**212 passed**；Phase 2 PR3（MCP 四地图工具暴露、`maps_io_lock`、日志脱敏与 FastMCP `Client` Mock E2E，`tests/test_control_map_tools.py`）后：**228 passed**（原有 212 个用例保持全绿，工具数 13 → 17 且原有 13 个工具顺序与签名零改动）。
 
 Phase 2 PR3 无硬件覆盖层（`mcp_server/tests/test_control_map_tools.py`）：
 
@@ -34,7 +34,8 @@ Phase 2 PR3 无硬件覆盖层（`mcp_server/tests/test_control_map_tools.py`）
 - `map_run` 可逆 2 边全链路 Mock E2E（成功 0 B 图像）、起点不匹配、不可逆边静态拒绝（`IRREVERSIBLE_GATE_BLOCKED`，0 HID、无诊断图）、运行失败诊断图策略、`release_all` 急停代次打断；
 - `maps_io_lock` 并发写/读串行化，以及地图工具参数/结果/异常日志白名单脱敏与绝对存储路径脱敏（`<maps_root>`）；
 - `PERIPHERAL_MAX_MAP_EDGES` 只限制单次 `map_run` 路径长度、不限制图资产总边数（分支图可保存，超长路径 0 HID 拒绝）；
-- 非领域异常（采集 readiness、快照加载、保存、执行器）均落在地图工具结构化错误边界内；执行阶段未知异常保守标记 `may_have_taken_effect=true`。
+- 非领域异常（采集 readiness、快照加载、保存、执行器）均落在地图工具结构化错误边界内；执行阶段未知异常保守标记 `may_have_taken_effect=true`；
+- 执行器在已派发业务 HID 后抛 `ControlMapError` / `ProtocolError` 时进入执行阶段模板（保留原错误码、`business_commands_sent` 按实际派发计数、`may_have_taken_effect=true`、best-effort `release_all` 并回填实际结果）；执行器静态校验阶段（0 派发）仍返回 precheck/0 HID。
 
 单文件或单用例：
 

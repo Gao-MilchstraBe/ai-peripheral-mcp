@@ -612,7 +612,20 @@ def test_map_save_dry_run_list_get_and_readonly_detection(tmp_path: Path) -> Non
             assert md["current_state"]["status"] == "matched"
             assert md["current_state"]["node_id"] == "order_form"
             assert md["current_state"]["matched_nodes"] == ["order_form"]
-            assert "frame_meta" in md["current_state"]
+            matched_meta = md["current_state"]["frame_meta"]
+            assert matched_meta["stale"] is False
+            assert matched_meta["frame_age_s"] >= 0.0
+
+            # 陈旧帧仍按只读诊断返回 matched，但必须携带 stale=True 与帧年龄。
+            cap.set_scene(form_scene, age_offset_s=2.0)
+            det_stale = await client.call_tool(
+                "map_get",
+                {"map_id": "erp_v1", "check_integrity": False, "detect_current_node": True},
+            )
+            stale_meta = det_stale.structured_content["current_state"]["frame_meta"]
+            assert det_stale.structured_content["current_state"]["status"] == "matched"
+            assert stale_meta["stale"] is True
+            assert stale_meta["frame_age_s"] > 1.0
 
             cap.set_scene(empty_scene)
             det_unknown = await client.call_tool(
@@ -636,7 +649,9 @@ def test_map_save_dry_run_list_get_and_readonly_detection(tmp_path: Path) -> Non
             assert rmd["current_state"]["error_code"] == "RESOLUTION_MISMATCH"
             assert rmd["current_state"]["expected_resolution"] == [FRAME_W, FRAME_H]
             assert rmd["current_state"]["actual_resolution"] == [640, 480]
-            assert "frame_meta" in rmd["current_state"]
+            mismatch_meta = rmd["current_state"]["frame_meta"]
+            assert mismatch_meta["stale"] is False
+            assert mismatch_meta["frame_age_s"] >= 0.0
             assert len(_business_cmds(tx)) == hid_before
 
     asyncio.run(_run())
@@ -1616,6 +1631,127 @@ def test_map_tools_wrap_non_domain_load_save_and_execute_errors(
 
     log_text = (tmp_path / "internal_errors.log").read_text(encoding="utf-8")
     assert "boom-secret-SECRET_INTERNAL_999" not in log_text
+
+
+def test_map_run_execute_phase_domain_errors_keep_effect_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """执行器在已派发 HID 后抛领域异常时，不得回落到 precheck/0 HID 模板。"""
+    import ai_peripheral_mcp.server as server_mod
+    from ai_peripheral_mcp.control_map import ControlMapError, MapErrorCode
+    from ai_peripheral_mcp.protocol import ErrorCode, ProtocolError
+
+    maps_root = tmp_path / "maps"
+    patches = _build_patches()
+    cap = E2ECapture(_render_scene(patches, list(_ANCHOR_REGIONS)))
+    tx = HookedMockTransport()
+    tx.connect()
+    server = create_server(
+        Settings(
+            maps_dir=maps_root,
+            templates_dir=tmp_path / "tpls",
+            log_file=tmp_path / "execute_domain.log",
+        ),
+        capture=cap,
+        transport=tx,
+    )
+
+    def _fake_after_dispatch(exc: BaseException) -> Any:
+        def _run(*_args: Any, **kwargs: Any) -> Any:
+            transport = kwargs["transport"]
+            transport.send_command("move", {"x": 100, "y": 100})
+            raise exc
+
+        return _run
+
+    async def _run() -> None:
+        async with Client(server) as client:
+            saved = (
+                await client.call_tool("map_save", _standard_save_args("domain_v1"))
+            ).structured_content
+            assert saved["ok"] is True
+
+            # 已派发 1 条业务 HID 后抛 ControlMapError：保留原错误码，但按执行阶段保守上报。
+            tx.sent_frames.clear()
+            with monkeypatch.context() as m:
+                m.setattr(
+                    server_mod,
+                    "execute_map_run",
+                    _fake_after_dispatch(
+                        ControlMapError(
+                            MapErrorCode.INVALID_ARG, "post-hid control map failure"
+                        )
+                    ),
+                )
+                res = await client.call_tool(
+                    "map_run",
+                    {
+                        "map_id": "domain_v1",
+                        "edges": ["fill_and_open_confirm"],
+                        "params": {"order_code": "ORD-DOMAIN"},
+                    },
+                )
+            data = res.structured_content
+            assert data["ok"] is False
+            assert data["error_code"] == "INVALID_ARG"
+            assert data["failure_phase"] == "execute"
+            assert data["business_commands_sent"] == 1
+            assert data["may_have_taken_effect"] is True
+            assert data["failed_step_may_have_taken_effect"] is True
+            assert data["release_all_attempted"] is True
+            assert data["release_all_succeeded"] is True
+            assert data["diagnostics"]["effect_state_unknown"] is True
+            assert data["diagnostics"]["dispatch_attempts"] == 1
+            assert [f["cmd"] for f in _business_cmds(tx)] == ["move"]
+            assert any(f["cmd"] == "release_all" for f in tx.sent_frames)
+
+            # 已派发 1 条业务 HID 后抛 ProtocolError：同样不得声称 0 HID。
+            tx.sent_frames.clear()
+            with monkeypatch.context() as m:
+                m.setattr(
+                    server_mod,
+                    "execute_map_run",
+                    _fake_after_dispatch(
+                        ProtocolError(
+                            ErrorCode.INVALID_JSON, "post-hid protocol failure"
+                        )
+                    ),
+                )
+                res = await client.call_tool(
+                    "map_run",
+                    {
+                        "map_id": "domain_v1",
+                        "edges": ["fill_and_open_confirm"],
+                        "params": {"order_code": "ORD-DOMAIN"},
+                    },
+                )
+            data = res.structured_content
+            assert data["ok"] is False
+            assert data["error_code"] == "INVALID_JSON"
+            assert data["failure_phase"] == "execute"
+            assert data["business_commands_sent"] == 1
+            assert data["may_have_taken_effect"] is True
+            assert data["release_all_attempted"] is True
+
+            # 执行器静态校验阶段（0 派发）抛 ControlMapError：仍可证明 0 HID。
+            tx.sent_frames.clear()
+            unknown_edge = await client.call_tool(
+                "map_run",
+                {
+                    "map_id": "domain_v1",
+                    "edges": ["no_such_edge"],
+                },
+            )
+            data = unknown_edge.structured_content
+            assert data["ok"] is False
+            assert data["error_code"] == "INVALID_ARG"
+            assert data["failure_phase"] == "precheck"
+            assert data["business_commands_sent"] == 0
+            assert data["may_have_taken_effect"] is False
+            assert data["release_all_attempted"] is False
+            assert _business_cmds(tx) == []
+
+    asyncio.run(_run())
 
 
 def test_map_run_wraps_owned_mock_readiness_failure(
