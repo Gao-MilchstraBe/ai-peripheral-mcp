@@ -468,6 +468,7 @@ class SerialTransport(HidTransport):
         allow_pre_write_reconnect: bool = True,
         pre_write_check: Callable[[], None] | None = None,
         deadline_monotonic: float | None = None,
+        final_write_guard: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """在已持有 ``self._lock`` 的前提下执行严格单次 JSONL 请求—回执交互（绝不重发已写出指令）。"""
         # 预校验 JSONL 可序列化性与 512B 帧长限制，避免非法负载消耗 _next_id 或触发无谓重连
@@ -549,7 +550,7 @@ class SerialTransport(HidTransport):
                     write_started=False,
                 ) from check_exc
 
-        # P1-2：若传入绝对 deadline，在 pre_write_check 完成后、真正写出前按剩余预算重新收紧串口读写超时
+        # P1-2：若传入绝对 deadline，在 pre_write_check 完成后、最后一次配置串口超时前按剩余预算收紧
         assert self._serial is not None
         if deadline_monotonic is not None:
             remaining = (
@@ -579,6 +580,21 @@ class SerialTransport(HidTransport):
                     may_have_taken_effect=False,
                 ) from cfg_exc
 
+        # P0-1：最终轻量写前守卫——位于最后一次可阻塞串口超时配置之后、write() 之前，
+        # 仅复检 stop/代次/绝对截止/粘性 abort，失败必须保持 write_started=False 且零字节写出。
+        if final_write_guard is not None:
+            try:
+                final_write_guard()
+            except TransportError as guard_exc:
+                raise TransportError(
+                    guard_exc.code,
+                    guard_exc.message,
+                    may_have_taken_effect=False,
+                    release_all_attempted=guard_exc.release_all_attempted,
+                    release_all_succeeded=guard_exc.release_all_succeeded,
+                    write_started=False,
+                ) from guard_exc
+
         self._next_id += 1
 
         # 阶段 2：写出 JSONL 帧并读取匹配 req_id 的单行回执；一旦进入 write()，指令即可能已送达固件生效，严禁重发
@@ -595,6 +611,19 @@ class SerialTransport(HidTransport):
 
         try:
             self._serial.write(raw_frame)
+            # P1-1：write() 完成后立即按绝对读取截止收紧 flush() 与首次 readline() 超时
+            if deadline_monotonic is not None:
+                rem_after_write = deadline - self._clock()
+                if rem_after_write <= _SERIAL_DEADLINE_EPSILON_S:
+                    raise TransportError(
+                        ErrorCode.SERIAL_TIMEOUT,
+                        f"[SERIAL_TIMEOUT] Deadline exceeded after writing {cmd!r} (id={req_id})",
+                        may_have_taken_effect=True,
+                        write_started=True,
+                    )
+                bounded_rem = min(effective_timeout, rem_after_write)
+                self._serial.write_timeout = bounded_rem
+                self._serial.timeout = bounded_rem
             self._serial.flush()
 
             injected_raw_line: bytes | None = None
@@ -619,6 +648,27 @@ class SerialTransport(HidTransport):
                 raw_line: Any = injected_raw_line
                 injected_raw_line = None
             else:
+                if deadline_monotonic is not None:
+                    rem_for_read = deadline - self._clock()
+                    if rem_for_read <= _SERIAL_DEADLINE_EPSILON_S:
+                        raise TransportError(
+                            ErrorCode.SERIAL_TIMEOUT,
+                            f"[SERIAL_TIMEOUT] Deadline exceeded before reading response "
+                            f"to {cmd!r} (id={req_id})",
+                            may_have_taken_effect=True,
+                            write_started=True,
+                        )
+                    try:
+                        self._serial.timeout = min(effective_timeout, rem_for_read)
+                    except BaseException as read_cfg_exc:
+                        if _is_disconnect_io_error(read_cfg_exc) and self._owns_serial:
+                            self._close_serial_handle_locked()
+                        raise self._classify_io_exception(
+                            read_cfg_exc,
+                            cmd=cmd,
+                            req_id=req_id,
+                            may_have_taken_effect=True,
+                        ) from read_cfg_exc
                 try:
                     raw_line = self._serial.readline(MAX_JSONL_BYTES + 1)
                 except BaseException as read_exc:
@@ -748,6 +798,7 @@ class SerialTransport(HidTransport):
         timeout_s: float | None = None,
         pre_write_check: Callable[[], None] | None = None,
         deadline_monotonic: float | None = None,
+        final_write_guard: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """发送单条 JSONL 指令并同步等待匹配 ``id`` 的回执。
 
@@ -767,6 +818,7 @@ class SerialTransport(HidTransport):
                     allow_pre_write_reconnect=True,
                     pre_write_check=pre_write_check,
                     deadline_monotonic=deadline_monotonic,
+                    final_write_guard=final_write_guard,
                 )
             except TransportError as exc:
                 if exc.may_have_taken_effect and should_auto_release_on_error(cmd):

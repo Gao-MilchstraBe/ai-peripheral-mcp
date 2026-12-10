@@ -4295,6 +4295,30 @@ class _GuardedCapture(ScreenCapture):
         return frame
 
 
+def _transport_supports_irreversible_write_gate(
+    transport: HidTransport,
+) -> tuple[bool, str]:
+    """P1-2：不可逆边既校验 supports_pre_write_check 能力标记，也校验绑定 send_command 实际签名。"""
+    if getattr(transport, "supports_pre_write_check", False) is not True:
+        return (False, "supports_pre_write_check_false")
+    try:
+        sig = inspect.signature(transport.send_command)
+    except (TypeError, ValueError):
+        return (False, "send_command_signature_uninspectable")
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    required_params = ("pre_write_check", "deadline_monotonic", "final_write_guard")
+    missing = [
+        name
+        for name in required_params
+        if name not in sig.parameters and not has_var_kw
+    ]
+    if missing:
+        return (False, f"send_command_missing_params:{','.join(missing)}")
+    return (True, "ok")
+
+
 class _GuardedHidTransport(HidTransport):
     """在每次业务 ``send_command`` 前后实施取消/代次/截止时间/分辨率/帧年龄/不可逆校验并统计实际写出数。
 
@@ -4344,9 +4368,7 @@ class _GuardedHidTransport(HidTransport):
         self.abort_message: str | None = None
         self.abort_frame: CapturedFrame | None = None
         self.abort_diagnostics: dict[str, Any] = {}
-        self.supports_pre_write_check = bool(
-            getattr(inner, "supports_pre_write_check", False)
-        )
+        self.supports_pre_write_check = _transport_supports_irreversible_write_gate(inner)[0]
         try:
             sig = inspect.signature(inner.send_command)
             has_var_kw = any(
@@ -4359,9 +4381,13 @@ class _GuardedHidTransport(HidTransport):
             self._inner_accepts_deadline_monotonic = (
                 "deadline_monotonic" in sig.parameters or has_var_kw
             )
+            self._inner_accepts_final_write_guard = (
+                "final_write_guard" in sig.parameters or has_var_kw
+            )
         except (TypeError, ValueError):
             self._inner_accepts_pre_write_check = False
             self._inner_accepts_deadline_monotonic = False
+            self._inner_accepts_final_write_guard = False
 
     def record_abort(
         self,
@@ -4514,6 +4540,7 @@ class _GuardedHidTransport(HidTransport):
         timeout_s: float | None = None,
         pre_write_check: Callable[[], None] | None = None,
         deadline_monotonic: float | None = None,
+        final_write_guard: Callable[[], None] | None = None,
     ) -> TransportResponse:
         if cmd in _NON_BUSINESS_COMMANDS:
             extra_kw: dict[str, Any] = {}
@@ -4523,6 +4550,10 @@ class _GuardedHidTransport(HidTransport):
                 pre_write_check()
             if self._inner_accepts_deadline_monotonic:
                 extra_kw["deadline_monotonic"] = deadline_monotonic
+            if self._inner_accepts_final_write_guard:
+                extra_kw["final_write_guard"] = final_write_guard
+            elif final_write_guard is not None:
+                final_write_guard()
             return self._inner.send_command(cmd, params, timeout_s=timeout_s, **extra_kw)
 
         pending_match = self._pending_match_frame if cmd == "click" else None
@@ -4694,6 +4725,13 @@ class _GuardedHidTransport(HidTransport):
                 pre_write_check()
             _probe_and_validate()
 
+        # P0-1：最终轻量写前守卫——仅复检 stop/代次/绝对截止/粘性 abort，不做抓帧或视觉匹配，
+        # 在串口最后一次可阻塞 timeout/write_timeout 配置之后、write() 之前执行。
+        def _lightweight_final_write_guard() -> None:
+            if final_write_guard is not None:
+                final_write_guard()
+            self._check_pre_dispatch_guards()
+
         # P1-2：计算底层 transport 时钟域下的绝对 deadline，确保 pre_write_check 耗时计入串口预算
         effective_abs_deadline = (
             min(self._deadline_monotonic, deadline_monotonic)
@@ -4717,6 +4755,10 @@ class _GuardedHidTransport(HidTransport):
                 _final_pre_write_check()
             if self._inner_accepts_deadline_monotonic:
                 call_kw["deadline_monotonic"] = tx_deadline
+            if self._inner_accepts_final_write_guard:
+                call_kw["final_write_guard"] = _lightweight_final_write_guard
+            else:
+                _lightweight_final_write_guard()
             resp = self._inner.send_command(
                 cmd,
                 params,
@@ -5323,21 +5365,26 @@ def execute_map_run(
                 },
             )
 
-        # P1-3：不可逆边强制要求底层传输支持实际写前 pre_write_check 线性化点，绝不退回调用前检查
-        if getattr(transport, "supports_pre_write_check", False) is not True:
+        # P1-2 / P1-3：不可逆边强制要求底层传输声明 supports_pre_write_check=True 且绑定
+        # send_command 实际签名接受 pre_write_check / deadline_monotonic / final_write_guard
+        gate_supported, gate_reason = _transport_supports_irreversible_write_gate(
+            transport
+        )
+        if not gate_supported:
             return _make_failure(
                 status="blocked",
                 error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
                 message=(
                     f"Irreversible edge {irrev_edge.edge_id!r} requires a transport "
-                    "with supports_pre_write_check=True so final gate validation runs "
-                    "immediately before wire write"
+                    "supporting pre_write_check, deadline_monotonic, and final_write_guard "
+                    f"({gate_reason})"
                 ),
                 failure_phase="gate",
                 blocked_edges=blocked,
                 safe_prefix_edges=safe_prefix,
                 diagnostics={
                     "reason": "transport_missing_pre_write_check",
+                    "detail_reason": gate_reason,
                     "transport_type": type(transport).__name__,
                 },
             )
@@ -6092,9 +6139,33 @@ def execute_map_run(
             fail_safe_prefix: list[str] = []
 
             sticky = _sticky_abort()
+            _device_transport_errors = {
+                ErrorCode.USB_NOT_MOUNTED.value,
+                ErrorCode.SERIAL_DISCONNECTED.value,
+                ErrorCode.INVALID_JSON.value,
+                ErrorCode.UNKNOWN_CMD.value,
+                ErrorCode.INVALID_ARG.value,
+            }
+            is_device_or_transport_error = (
+                not guarded_transport.pre_dispatch_aborted
+                and (
+                    edge_outcome.error_code in _device_transport_errors
+                    or (
+                        edge_outcome.error_code == ErrorCode.SERIAL_TIMEOUT.value
+                        and cmds_in_failed_step > 0
+                    )
+                )
+            )
+            # P1-3：若已有 CANCELLED / SEQUENCE_TIMEOUT 粘性 abort 且非设备/传输错误，
+            # 以粘性 abort 为主错误（防止 verify WAIT_TIMEOUT 覆盖或重复嵌套 CANCELLED），
+            # 原始抓帧/等待异常放于 diagnostics.secondary_abort
             promote_sticky = sticky is not None and (
                 guarded_transport.pre_dispatch_aborted
                 or edge_outcome.error_code == "CAPTURE_ERROR"
+                or (
+                    sticky[0] in {"CANCELLED", "SEQUENCE_TIMEOUT"}
+                    and not is_device_or_transport_error
+                )
             )
             if promote_sticky:
                 assert sticky is not None
@@ -6102,6 +6173,15 @@ def execute_map_run(
                 fail_diag.update(s_diag)
                 if s_frame is not None:
                     fail_frame = s_frame
+                if (
+                    "secondary_abort" not in fail_diag
+                    and edge_outcome.error_code is not None
+                    and edge_outcome.error_code != fail_code
+                ):
+                    fail_diag["secondary_abort"] = {
+                        "error_code": edge_outcome.error_code,
+                        "message": edge_outcome.message or "",
+                    }
                 if fail_code == MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value:
                     fail_status = "blocked"
                     fail_phase = "gate"

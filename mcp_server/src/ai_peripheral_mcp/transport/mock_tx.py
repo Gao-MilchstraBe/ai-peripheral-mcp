@@ -245,6 +245,7 @@ class MockTransport(HidTransport):
         timeout_s: float | None = None,
         pre_write_check: Callable[[], None] | None = None,
         deadline_monotonic: float | None = None,
+        final_write_guard: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """编码校验单条 JSONL 指令、记录已发帧、联动 MockCapture 并返回标准回执。"""
         validate_command_envelope(cmd, params, timeout_s)
@@ -288,6 +289,19 @@ class MockTransport(HidTransport):
                         may_have_taken_effect=False,
                         write_started=False,
                     )
+
+            if final_write_guard is not None:
+                try:
+                    final_write_guard()
+                except TransportError as guard_exc:
+                    raise TransportError(
+                        guard_exc.code,
+                        guard_exc.message,
+                        may_have_taken_effect=False,
+                        release_all_attempted=guard_exc.release_all_attempted,
+                        release_all_succeeded=guard_exc.release_all_succeeded,
+                        write_started=False,
+                    ) from guard_exc
 
             self._next_id += 1
             self.raw_frames.append(raw_frame)

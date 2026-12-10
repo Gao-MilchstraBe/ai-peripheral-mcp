@@ -617,7 +617,7 @@ def run_wait_for_condition(
         try:
             current = capture.get_latest_frame_meta()
         except Exception as exc:
-            if _is_cancelled():
+            if strict_map_mode and _is_cancelled():
                 return _cancelled_wait("Wait cancelled during capture")
             return WaitResult(
                 ok=False,

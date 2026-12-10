@@ -114,11 +114,14 @@ def format_safety_transport_error(
     extra_context: str | None = None,
 ) -> TransportError:
     """在保留错误码与原始消息可匹配性的前提下，幂等补齐截屏确认与释放未送达提示。"""
-    effective_may_have_taken_effect = (
-        exc.may_have_taken_effect
-        or force_screenshot_hint
-        or exc.code == ErrorCode.SERIAL_TIMEOUT
-    )
+    if exc.write_started is False:
+        effective_may_have_taken_effect = False
+    else:
+        effective_may_have_taken_effect = (
+            exc.may_have_taken_effect
+            or force_screenshot_hint
+            or exc.code == ErrorCode.SERIAL_TIMEOUT
+        )
 
     notes: list[str] = []
     if extra_context and extra_context not in exc.message:
@@ -186,13 +189,15 @@ class HidTransport(ABC):
         timeout_s: float | None = None,
         pre_write_check: Callable[[], None] | None = None,
         deadline_monotonic: float | None = None,
+        final_write_guard: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """发送单条 JSONL 指令并同步等待回执。
 
         注意：非幂等指令超时或异常时绝不可自动重发；
         若 cmd 属于 PRESS_STATE_COMMANDS，异常后立即触发有限次重试的 release_all。
-        可选 ``pre_write_check`` 在所有写前准备/重连完成后、真正写出底层字节之前调用；
-        可选 ``deadline_monotonic`` 用于在 hook 完成后重新按绝对截止时间收紧读写超时。
+        可选 ``pre_write_check`` 在所有写前准备/重连完成后调用（可阻塞）；
+        可选 ``deadline_monotonic`` 用于在 hook 完成后重新按绝对截止时间收紧读写超时；
+        可选 ``final_write_guard`` 在最后一次串口超时配置之后、真正写出字节之前做轻量复检。
         """
 
     @abstractmethod
