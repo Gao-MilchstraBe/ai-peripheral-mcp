@@ -378,7 +378,7 @@ def map_run(
 | :--- | :--- |
 | PR1 | 配置扩展；`vision.py` 的模板编解码/提供者协议；`sequence.py` 预算辅助；`control_map.py` 的 Schema、`MapSnapshot`、`MapStore`、编译器；`tests/test_control_map_store.py`。 |
 | PR2 | `evaluate_node_state`、`wait_for_node_state`、`execute_map_run`、不可逆门禁、帧守卫、急停代次、效果聚合；`tests/test_control_map_exec.py`。 |
-| PR3 | `map_list` / `map_get` / `map_save` / `map_run` 注册、`maps_io_lock`、日志脱敏、Mock E2E、文档与真机验收。 |
+| PR3 | `map_list` / `map_get` / `map_save` / `map_run` 注册、`maps_io_lock`、日志脱敏、Mock E2E、文档与真机验收。（PR3 已实现 Mock 端到端；真机 V1–V5 待验证） |
 
 ---
 
