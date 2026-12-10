@@ -1128,6 +1128,11 @@ def execute_sequence(
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] | None = None,
     started_monotonic: float | None = None,
+    pre_click_validator: Callable[
+        [CapturedFrame, TemplateMatchResult, ValidatedStep],
+        tuple[str, str] | None,
+    ]
+    | None = None,
 ) -> SequenceOutcome:
     """在单调截止时间与防重发语义下顺序执行预校验步骤。"""
     t0 = started_monotonic if started_monotonic is not None else clock()
@@ -1589,6 +1594,36 @@ def execute_sequence(
                     ),
                     frame=match_frame,
                 )
+
+            if pre_click_validator is not None:
+                try:
+                    validation_err = pre_click_validator(match_frame, mres, step)
+                except Exception as exc:
+                    return _fail(
+                        status="error",
+                        step_idx=step.index,
+                        error_code="IRREVERSIBLE_GATE_BLOCKED",
+                        message=f"Pre-click validation raised an error: {exc}",
+                        frame=match_frame,
+                    )
+                if validation_err is not None:
+                    if (
+                        isinstance(validation_err, tuple)
+                        and len(validation_err) == 2
+                        and isinstance(validation_err[0], str)
+                        and isinstance(validation_err[1], str)
+                    ):
+                        val_code, val_msg = validation_err
+                    else:
+                        val_code = "IRREVERSIBLE_GATE_BLOCKED"
+                        val_msg = f"Pre-click validation rejected click: {validation_err!r}"
+                    return _fail(
+                        status="error",
+                        step_idx=step.index,
+                        error_code=val_code,
+                        message=val_msg,
+                        frame=match_frame,
+                    )
 
             # 若动作带 verify 且刚发生过停泊/匹配，将最新基线更新为紧邻点击前的状态
             if step.verify is not None:
