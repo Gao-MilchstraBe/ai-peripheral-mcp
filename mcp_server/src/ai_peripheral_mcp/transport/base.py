@@ -181,11 +181,13 @@ class HidTransport(ABC):
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
+        pre_write_check: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """发送单条 JSONL 指令并同步等待回执。
 
         注意：非幂等指令超时或异常时绝不可自动重发；
         若 cmd 属于 PRESS_STATE_COMMANDS，异常后立即触发有限次重试的 release_all。
+        可选 ``pre_write_check`` 在所有写前准备/重连完成后、真正写出底层字节之前调用。
         """
 
     @abstractmethod

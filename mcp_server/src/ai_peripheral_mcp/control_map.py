@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -3790,6 +3791,30 @@ def wait_for_node_state(
         )
 
     diag_seq = (diag_frame.session_gen, diag_frame.grab_seq)
+    if diag_seq < high_water_seq or diag_seq < effective_baseline:
+        return NodeWaitResult(
+            ok=False,
+            status="error",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail=(
+                f"Diagnosis frame sequence {list(diag_seq)} regressed behind "
+                f"high-water {list(high_water_seq)} / baseline {list(effective_baseline)}"
+            ),
+            error_code=MapErrorCode.STALE_MATCH_FRAME.value,
+            evaluation=last_eval,
+            last_frame=diag_frame,
+            diagnostics={
+                "expected_node": target_node.node_id,
+                "observed_node": None,
+                "reason": "diag_frame_seq_regressed",
+                "high_water_seq": list(high_water_seq),
+                "baseline_seq": list(effective_baseline),
+                "observed_seq": list(diag_seq),
+            },
+            may_have_taken_effect=False,
+        )
     if samples == 0 and diag_seq <= effective_baseline:
         return NodeWaitResult(
             ok=False,
@@ -3811,8 +3836,89 @@ def wait_for_node_state(
             },
             may_have_taken_effect=False,
         )
+    if diag_seq <= high_water_seq or diag_seq <= effective_baseline:
+        return NodeWaitResult(
+            ok=False,
+            status="error",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail=(
+                f"Diagnosis frame sequence {list(diag_seq)} is not strictly newer "
+                f"than high-water {list(high_water_seq)} and baseline "
+                f"{list(effective_baseline)}"
+            ),
+            error_code=MapErrorCode.STALE_MATCH_FRAME.value,
+            evaluation=last_eval,
+            last_frame=diag_frame,
+            diagnostics={
+                "expected_node": target_node.node_id,
+                "observed_node": None,
+                "reason": "diag_frame_not_newer_than_high_water",
+                "high_water_seq": list(high_water_seq),
+                "baseline_seq": list(effective_baseline),
+                "observed_seq": list(diag_seq),
+            },
+            may_have_taken_effect=False,
+        )
 
-    # 用年龄合格的新鲜诊断帧做全节点诊断
+    # detect_current_node 前再次复检年龄、急停与总截止
+    if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+        return NodeWaitResult(
+            ok=False,
+            status="cancelled",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail="Node state wait cancelled before timeout diagnosis matching",
+            error_code="CANCELLED",
+            evaluation=last_eval,
+            last_frame=diag_frame,
+            may_have_taken_effect=False,
+        )
+    if (
+        deadline_monotonic is not None
+        and (deadline_monotonic - clock()) <= _DEADLINE_EPSILON_S
+    ):
+        return NodeWaitResult(
+            ok=False,
+            status="timeout",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail=(
+                f"Deadline exceeded before timeout diagnosis matching for node "
+                f"{target_node.node_id!r}"
+            ),
+            error_code="SEQUENCE_TIMEOUT",
+            evaluation=last_eval,
+            last_frame=diag_frame,
+            may_have_taken_effect=False,
+        )
+    pre_match_age = clock() - diag_frame.captured_monotonic
+    if pre_match_age > valid_max_age:
+        return NodeWaitResult(
+            ok=False,
+            status="error",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail=(
+                f"Diagnosis frame age {pre_match_age:.3f}s exceeds max_frame_age_s="
+                f"{valid_max_age:.3f}s before diagnosis matching"
+            ),
+            error_code=MapErrorCode.STALE_MATCH_FRAME.value,
+            evaluation=last_eval,
+            last_frame=diag_frame,
+            diagnostics={
+                "expected_node": target_node.node_id,
+                "frame_age_s": round(pre_match_age, 4),
+                "max_frame_age_s": valid_max_age,
+            },
+            may_have_taken_effect=False,
+        )
+
+    # 用年龄合格且严格新于 high-water/baseline 的新鲜诊断帧做全节点诊断
     detection: NodeDetectionResult | None = None
     if snapshot.control_map is not None:
         try:
@@ -3866,6 +3972,29 @@ def wait_for_node_state(
             error_code="SEQUENCE_TIMEOUT",
             evaluation=last_eval,
             last_frame=diag_frame,
+            may_have_taken_effect=False,
+        )
+    post_match_age = clock() - diag_frame.captured_monotonic
+    if post_match_age > valid_max_age:
+        return NodeWaitResult(
+            ok=False,
+            status="error",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=samples,
+            detail=(
+                f"Diagnosis frame aged to {post_match_age:.3f}s (> {valid_max_age:.3f}s) "
+                f"during timeout diagnosis matching for node {target_node.node_id!r}"
+            ),
+            error_code=MapErrorCode.STALE_MATCH_FRAME.value,
+            evaluation=last_eval,
+            last_frame=diag_frame,
+            diagnostics={
+                "expected_node": target_node.node_id,
+                "observed_node": None,
+                "frame_age_s": round(post_match_age, 4),
+                "max_frame_age_s": valid_max_age,
+            },
             may_have_taken_effect=False,
         )
 
@@ -3977,6 +4106,10 @@ class _GuardedCapture(ScreenCapture):
         self.abort_frame = frame
         self.abort_diagnostics = dict(diagnostics) if diagnostics else {}
 
+    def observe_seq(self, seq: tuple[int, int]) -> None:
+        if self.max_seen_seq is None or seq > self.max_seen_seq:
+            self.max_seen_seq = seq
+
     def start(self) -> None:
         self._inner.start()
 
@@ -4048,8 +4181,25 @@ class _GuardedCapture(ScreenCapture):
                 },
             )
             raise RuntimeError(msg)
-        self.last_valid_frame = frame
         seen_seq = (frame.session_gen, frame.grab_seq)
+        # P0-2：拒绝倒退帧（仅允许相等重复读或 session_gen/grab_seq 元组推进），一旦倒退粘性中止
+        if self.max_seen_seq is not None and seen_seq < self.max_seen_seq:
+            msg = (
+                f"Captured frame sequence regressed from {list(self.max_seen_seq)} "
+                f"to {list(seen_seq)}"
+            )
+            self.record_abort(
+                MapErrorCode.STALE_MATCH_FRAME.value,
+                msg,
+                frame=frame,
+                diagnostics={
+                    "reason": "frame_seq_regressed",
+                    "max_seen_seq": list(self.max_seen_seq),
+                    "observed_seq": list(seen_seq),
+                },
+            )
+            raise RuntimeError(msg)
+        self.last_valid_frame = frame
         if self.max_seen_seq is None or seen_seq > self.max_seen_seq:
             self.max_seen_seq = seen_seq
         return frame
@@ -4098,11 +4248,23 @@ class _GuardedHidTransport(HidTransport):
             | None
         ) = None
         self._edge_high_water_seq: tuple[int, int] | None = None
+        self._last_pre_dispatch_high_water: tuple[int, int] | None = None
         self.pre_dispatch_aborted = False
         self.abort_reason: str | None = None
         self.abort_message: str | None = None
         self.abort_frame: CapturedFrame | None = None
         self.abort_diagnostics: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(inner.send_command)
+            self._inner_accepts_pre_write_check = (
+                "pre_write_check" in sig.parameters
+                or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            )
+        except (TypeError, ValueError):
+            self._inner_accepts_pre_write_check = False
 
     def record_abort(
         self,
@@ -4125,11 +4287,27 @@ class _GuardedHidTransport(HidTransport):
         self._pending_match_frame = None
         self._pre_dispatch_validator = None
         self._edge_high_water_seq = None
+        self._last_pre_dispatch_high_water = None
         self.pre_dispatch_aborted = False
 
     def observe_seq(self, seq: tuple[int, int]) -> None:
         if self._edge_high_water_seq is None or seq > self._edge_high_water_seq:
             self._edge_high_water_seq = seq
+
+    def observe_pre_dispatch_seq(self, seq: tuple[int, int]) -> None:
+        self.observe_seq(seq)
+        if (
+            self._last_pre_dispatch_high_water is None
+            or seq > self._last_pre_dispatch_high_water
+        ):
+            self._last_pre_dispatch_high_water = seq
+
+    def get_verify_frame_floor(self) -> tuple[int, int] | None:
+        return self._last_pre_dispatch_high_water
+
+    @property
+    def edge_high_water_seq(self) -> tuple[int, int] | None:
+        return self._edge_high_water_seq
 
     def set_pending_match_frame(self, frame: CapturedFrame | None) -> None:
         self._pending_match_frame = frame
@@ -4222,8 +4400,15 @@ class _GuardedHidTransport(HidTransport):
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
+        pre_write_check: Callable[[], None] | None = None,
     ) -> TransportResponse:
         if cmd in _NON_BUSINESS_COMMANDS:
+            if self._inner_accepts_pre_write_check:
+                return self._inner.send_command(
+                    cmd, params, timeout_s=timeout_s, pre_write_check=pre_write_check
+                )
+            if pre_write_check is not None:
+                pre_write_check()
             return self._inner.send_command(cmd, params, timeout_s=timeout_s)
 
         pending_match = self._pending_match_frame if cmd == "click" else None
@@ -4234,134 +4419,53 @@ class _GuardedHidTransport(HidTransport):
 
         pre_probe_frame = self._capture.last_valid_frame
         if self._capture.max_seen_seq is not None:
-            self.observe_seq(self._capture.max_seen_seq)
+            self.observe_pre_dispatch_seq(self._capture.max_seen_seq)
         t_before_probe = self._clock()
         pre_probe_was_fresh = (
             pre_probe_frame is not None
             and (t_before_probe - pre_probe_frame.captured_monotonic)
             <= self._max_frame_age_s
         )
-
-        try:
-            probe_frame = self._capture.get_latest_frame_meta()
-        except Exception as exc:
-            if self._capture.abort_reason is not None:
-                self.record_abort(
-                    self._capture.abort_reason,
-                    self._capture.abort_message or str(exc),
-                    frame=self._capture.abort_frame,
-                    diagnostics=self._capture.abort_diagnostics,
-                )
-            else:
-                self.record_abort(
-                    "CAPTURE_ERROR",
-                    f"Failed to probe capture before HID dispatch: {exc}",
-                )
-            self._raise_pre_dispatch_abort(
-                self.abort_message or str(exc), cause=exc
-            )
-
-        pre_dispatch_seq = (probe_frame.session_gen, probe_frame.grab_seq)
-        self.observe_seq(pre_dispatch_seq)
-
-        # 派发线性化点前复检：覆盖 probe 期间发生的急停事件/代次推进、deadline 耗尽、
-        # 粘性分辨率/抓帧异常、已匹配点击帧超龄以及不可逆最终 probe 帧校验。
-        # 此检查通过后立即调用 inner.send_command（绝不持 control_lock 以防与 release_all 死锁）；
-        # 检查后到串口写出之间的极窄窗口属在途命令，由 execute_sequence 的有界等待与释放收尾；
-        # PR3 须保证急停先置位事件并推进代次再等待 hid_exec_lock。
-        remaining_s = self._check_pre_dispatch_guards()
-
         watched_frame = (
             pending_match
             if pending_match is not None
             else (pre_probe_frame if pre_probe_was_fresh else None)
         )
-        if cmd == "click" and watched_frame is not None:
-            watched_age = self._clock() - watched_frame.captured_monotonic
-            if watched_age > self._max_frame_age_s:
-                msg = (
-                    f"Matched frame age {watched_age:.3f}s exceeds limit "
-                    f"{self._max_frame_age_s:.3f}s after pre-dispatch probe"
-                )
-                self._capture.record_abort(
-                    MapErrorCode.STALE_MATCH_FRAME.value,
-                    msg,
-                    frame=watched_frame,
-                    diagnostics={
-                        "frame_age_s": round(watched_age, 4),
-                        "max_frame_age_s": self._max_frame_age_s,
-                    },
-                )
-                self.record_abort(
-                    MapErrorCode.STALE_MATCH_FRAME.value,
-                    msg,
-                    frame=watched_frame,
-                    diagnostics={
-                        "frame_age_s": round(watched_age, 4),
-                        "max_frame_age_s": self._max_frame_age_s,
-                    },
-                )
-                self._raise_pre_dispatch_abort(msg)
+        latest_pre_dispatch_seq: list[tuple[int, int] | None] = [None]
 
-        # P0-A：不可逆点击的最终 probe 帧节点+锚点+精确 HID 坐标校验
-        if self._pre_dispatch_validator is not None:
+        def _probe_and_validate() -> float:
+            self._check_pre_dispatch_guards()
             try:
-                val_err = self._pre_dispatch_validator(cmd, params, probe_frame)
+                probe_frame = self._capture.get_latest_frame_meta()
             except Exception as exc:
-                msg = f"Pre-dispatch validation raised an error: {exc}"
-                self.record_abort(
-                    MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                    msg,
-                    frame=probe_frame,
-                )
-                self._raise_pre_dispatch_abort(msg, cause=exc)
-            if val_err is not None:
-                if (
-                    isinstance(val_err, tuple)
-                    and len(val_err) == 2
-                    and isinstance(val_err[0], str)
-                    and isinstance(val_err[1], str)
-                ):
-                    val_code, val_msg = val_err
+                if self._capture.abort_reason is not None:
+                    self.record_abort(
+                        self._capture.abort_reason,
+                        self._capture.abort_message or str(exc),
+                        frame=self._capture.abort_frame,
+                        diagnostics=self._capture.abort_diagnostics,
+                    )
                 else:
-                    val_code = MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value
-                    val_msg = f"Pre-dispatch validation rejected command: {val_err!r}"
-                self.record_abort(val_code, val_msg, frame=probe_frame)
-                self._raise_pre_dispatch_abort(val_msg)
+                    self.record_abort(
+                        "CAPTURE_ERROR",
+                        f"Failed to probe capture before HID dispatch: {exc}",
+                    )
+                self._raise_pre_dispatch_abort(
+                    self.abort_message or str(exc), cause=exc
+                )
 
-            # 校验耗时后再次复检取消、截止时间与 probe/match 帧新鲜度
-            remaining_s = self._check_pre_dispatch_guards()
-            probe_age = self._clock() - probe_frame.captured_monotonic
-            if probe_age > self._max_frame_age_s:
-                msg = (
-                    f"Pre-dispatch probe frame age {probe_age:.3f}s exceeds limit "
-                    f"{self._max_frame_age_s:.3f}s after validation"
-                )
-                self._capture.record_abort(
-                    MapErrorCode.STALE_MATCH_FRAME.value,
-                    msg,
-                    frame=probe_frame,
-                    diagnostics={
-                        "frame_age_s": round(probe_age, 4),
-                        "max_frame_age_s": self._max_frame_age_s,
-                    },
-                )
-                self.record_abort(
-                    MapErrorCode.STALE_MATCH_FRAME.value,
-                    msg,
-                    frame=probe_frame,
-                    diagnostics={
-                        "frame_age_s": round(probe_age, 4),
-                        "max_frame_age_s": self._max_frame_age_s,
-                    },
-                )
-                self._raise_pre_dispatch_abort(msg)
+            probe_seq = (probe_frame.session_gen, probe_frame.grab_seq)
+            latest_pre_dispatch_seq[0] = probe_seq
+            self.observe_pre_dispatch_seq(probe_seq)
+
+            remaining = self._check_pre_dispatch_guards()
+
             if cmd == "click" and watched_frame is not None:
                 watched_age = self._clock() - watched_frame.captured_monotonic
                 if watched_age > self._max_frame_age_s:
                     msg = (
                         f"Matched frame age {watched_age:.3f}s exceeds limit "
-                        f"{self._max_frame_age_s:.3f}s after pre-dispatch validation"
+                        f"{self._max_frame_age_s:.3f}s after pre-dispatch probe"
                     )
                     self._capture.record_abort(
                         MapErrorCode.STALE_MATCH_FRAME.value,
@@ -4383,13 +4487,112 @@ class _GuardedHidTransport(HidTransport):
                     )
                     self._raise_pre_dispatch_abort(msg)
 
-        # P1-A：按 probe/校验后的真实剩余总预算收紧单条命令超时
+            # P0-A：不可逆点击在当前 probe 帧上原子校验节点+锚点+精确 HID 坐标
+            if self._pre_dispatch_validator is not None:
+                try:
+                    val_err = self._pre_dispatch_validator(cmd, params, probe_frame)
+                except Exception as exc:
+                    msg = f"Pre-dispatch validation raised an error: {exc}"
+                    self.record_abort(
+                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                        msg,
+                        frame=probe_frame,
+                    )
+                    self._raise_pre_dispatch_abort(msg, cause=exc)
+                if val_err is not None:
+                    if (
+                        isinstance(val_err, tuple)
+                        and len(val_err) == 2
+                        and isinstance(val_err[0], str)
+                        and isinstance(val_err[1], str)
+                    ):
+                        val_code, val_msg = val_err
+                    else:
+                        val_code = MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value
+                        val_msg = f"Pre-dispatch validation rejected command: {val_err!r}"
+                    self.record_abort(val_code, val_msg, frame=probe_frame)
+                    self._raise_pre_dispatch_abort(val_msg)
+
+                remaining = self._check_pre_dispatch_guards()
+                probe_age = self._clock() - probe_frame.captured_monotonic
+                if probe_age > self._max_frame_age_s:
+                    msg = (
+                        f"Pre-dispatch probe frame age {probe_age:.3f}s exceeds limit "
+                        f"{self._max_frame_age_s:.3f}s after validation"
+                    )
+                    self._capture.record_abort(
+                        MapErrorCode.STALE_MATCH_FRAME.value,
+                        msg,
+                        frame=probe_frame,
+                        diagnostics={
+                            "frame_age_s": round(probe_age, 4),
+                            "max_frame_age_s": self._max_frame_age_s,
+                        },
+                    )
+                    self.record_abort(
+                        MapErrorCode.STALE_MATCH_FRAME.value,
+                        msg,
+                        frame=probe_frame,
+                        diagnostics={
+                            "frame_age_s": round(probe_age, 4),
+                            "max_frame_age_s": self._max_frame_age_s,
+                        },
+                    )
+                    self._raise_pre_dispatch_abort(msg)
+                if cmd == "click" and watched_frame is not None:
+                    watched_age = self._clock() - watched_frame.captured_monotonic
+                    if watched_age > self._max_frame_age_s:
+                        msg = (
+                            f"Matched frame age {watched_age:.3f}s exceeds limit "
+                            f"{self._max_frame_age_s:.3f}s after pre-dispatch validation"
+                        )
+                        self._capture.record_abort(
+                            MapErrorCode.STALE_MATCH_FRAME.value,
+                            msg,
+                            frame=watched_frame,
+                            diagnostics={
+                                "frame_age_s": round(watched_age, 4),
+                                "max_frame_age_s": self._max_frame_age_s,
+                            },
+                        )
+                        self.record_abort(
+                            MapErrorCode.STALE_MATCH_FRAME.value,
+                            msg,
+                            frame=watched_frame,
+                            diagnostics={
+                                "frame_age_s": round(watched_age, 4),
+                                "max_frame_age_s": self._max_frame_age_s,
+                            },
+                        )
+                        self._raise_pre_dispatch_abort(msg)
+            return remaining
+
+        # 入口先做一次 probe + 校验以快速失败并按真实剩余总预算收紧 timeout_s
+        remaining_s = _probe_and_validate()
         effective_timeout_s = (
             remaining_s if timeout_s is None else min(float(timeout_s), remaining_s)
         )
 
+        # P0-1：实际写前线性化点闭包——在串口完成写前准备/自动重连/release_all 之后、
+        # self._serial.write() 之前再次执行急停/代次/截止/分辨率/高水位复检（不可逆 click 重跑全校验）
+        def _final_pre_write_check() -> None:
+            if pre_write_check is not None:
+                pre_write_check()
+            _probe_and_validate()
+
         try:
-            resp = self._inner.send_command(cmd, params, timeout_s=effective_timeout_s)
+            if self._inner_accepts_pre_write_check:
+                resp = self._inner.send_command(
+                    cmd,
+                    params,
+                    timeout_s=effective_timeout_s,
+                    pre_write_check=_final_pre_write_check,
+                )
+            else:
+                _final_pre_write_check()
+                resp = self._inner.send_command(
+                    cmd, params, timeout_s=effective_timeout_s
+                )
         except TransportError as exc:
             # P1-D：优先按 write_started 判定是否实际进入底层写出；None 时回退到 may_have_taken_effect
             if exc.write_started is True or (
@@ -4404,7 +4607,37 @@ class _GuardedHidTransport(HidTransport):
         if not resp.ok and resp.err == ErrorCode.USB_NOT_MOUNTED:
             self.transport_may_have_taken_effect = True
 
+        # P1-4：失败回执不需要 post-command baseline，绝不发起抓帧，直接保留设备主错误
+        if not resp.ok:
+            self.last_post_cmd_frame = None
+            return resp
+
         ack_monotonic = self._clock()
+        # P1-4：收到成功回执后、发起基线抓帧前先查急停与剩余总预算；已耗尽则 0 次抓帧直接终止
+        if _is_stop_triggered(
+            self._stop_event,
+            self._expected_stop_generation,
+            self._stop_generation_getter,
+        ):
+            self.last_post_cmd_frame = None
+            self.record_abort(
+                "CANCELLED",
+                "Map run cancelled before capturing post-command baseline frame",
+            )
+            return resp
+        if (
+            self._deadline_monotonic - ack_monotonic
+            <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S
+        ):
+            self.last_post_cmd_frame = None
+            self.record_abort(
+                "SEQUENCE_TIMEOUT",
+                "Map run deadline reached before capturing post-command baseline frame",
+            )
+            return resp
+
+        pre_dispatch_seq = latest_pre_dispatch_seq[0]
+        assert pre_dispatch_seq is not None
         required_seq = (
             self._edge_high_water_seq
             if self._edge_high_water_seq is not None
@@ -4412,36 +4645,6 @@ class _GuardedHidTransport(HidTransport):
         )
         if pre_dispatch_seq > required_seq:
             required_seq = pre_dispatch_seq
-
-        # 若设备返回 ok=False，仅立即抓取一次以记录伴随抓帧/分辨率异常（供 secondary_abort），不耗时短轮询
-        if not resp.ok:
-            try:
-                cand = self._capture.get_latest_frame_meta()
-            except Exception as exc:
-                self.last_post_cmd_frame = None
-                if self._capture.abort_reason is not None:
-                    self.record_abort(
-                        self._capture.abort_reason,
-                        self._capture.abort_message or str(exc),
-                        frame=self._capture.abort_frame,
-                        diagnostics=self._capture.abort_diagnostics,
-                    )
-                else:
-                    self.record_abort(
-                        "CAPTURE_ERROR",
-                        f"Failed to capture post-command baseline frame: {exc}",
-                    )
-            else:
-                cand_seq = (cand.session_gen, cand.grab_seq)
-                if (
-                    cand_seq > required_seq
-                    and cand.captured_monotonic >= ack_monotonic - _DEADLINE_EPSILON_S
-                ):
-                    self.observe_seq(cand_seq)
-                    self.last_post_cmd_frame = cand
-                else:
-                    self.last_post_cmd_frame = None
-            return resp
 
         # P1-B：成功回执后只接受严格新于 pre_dispatch_seq 与边级高水位且捕获时间 >= ack_monotonic 的帧
         poll_budget_s = min(0.25, self._max_frame_age_s)
@@ -4459,7 +4662,24 @@ class _GuardedHidTransport(HidTransport):
                 cand = self._capture.get_latest_frame_meta()
             except Exception as exc:
                 self.last_post_cmd_frame = None
-                if self._capture.abort_reason is not None:
+                if _is_stop_triggered(
+                    self._stop_event,
+                    self._expected_stop_generation,
+                    self._stop_generation_getter,
+                ):
+                    self.record_abort(
+                        "CANCELLED",
+                        "Map run cancelled during post-command baseline capture",
+                    )
+                elif (
+                    self._deadline_monotonic - self._clock()
+                    <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S
+                ):
+                    self.record_abort(
+                        "SEQUENCE_TIMEOUT",
+                        "Map run deadline exceeded during post-command baseline capture",
+                    )
+                elif self._capture.abort_reason is not None:
                     self.record_abort(
                         self._capture.abort_reason,
                         self._capture.abort_message or str(exc),
@@ -4471,6 +4691,31 @@ class _GuardedHidTransport(HidTransport):
                         "CAPTURE_ERROR",
                         f"Failed to capture post-command baseline frame: {exc}",
                     )
+                return resp
+
+            # P1-4：抓帧完成后再次复检 stop 与总截止；已耗尽不得把该帧当作可用基线
+            if _is_stop_triggered(
+                self._stop_event,
+                self._expected_stop_generation,
+                self._stop_generation_getter,
+            ):
+                self.last_post_cmd_frame = None
+                self.record_abort(
+                    "CANCELLED",
+                    "Map run cancelled after post-command baseline capture",
+                    frame=cand,
+                )
+                return resp
+            if (
+                self._deadline_monotonic - self._clock()
+                <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S
+            ):
+                self.last_post_cmd_frame = None
+                self.record_abort(
+                    "SEQUENCE_TIMEOUT",
+                    "Map run deadline reached after post-command baseline capture",
+                    frame=cand,
+                )
                 return resp
 
             cand_seq = (cand.session_gen, cand.grab_seq)
@@ -4489,19 +4734,6 @@ class _GuardedHidTransport(HidTransport):
             else:
                 last_rejected_frame = cand
 
-            if _is_stop_triggered(
-                self._stop_event,
-                self._expected_stop_generation,
-                self._stop_generation_getter,
-            ):
-                self.last_post_cmd_frame = None
-                self.record_abort(
-                    "CANCELLED",
-                    "Map run cancelled while waiting for post-command baseline frame",
-                    frame=last_rejected_frame,
-                )
-                return resp
-
             rem_poll = poll_deadline - self._clock()
             if rem_poll <= _DEADLINE_EPSILON_S:
                 break
@@ -4519,13 +4751,33 @@ class _GuardedHidTransport(HidTransport):
                     frame=last_rejected_frame,
                 )
                 return resp
+            if (
+                self._deadline_monotonic - self._clock()
+                <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S
+            ):
+                self.last_post_cmd_frame = None
+                self.record_abort(
+                    "SEQUENCE_TIMEOUT",
+                    "Map run deadline reached while waiting for post-command baseline frame",
+                    frame=last_rejected_frame,
+                )
+                return resp
 
         if post_frame is not None:
             self.last_post_cmd_frame = post_frame
             return resp
 
         self.last_post_cmd_frame = None
-        if saw_pre_ack_timestamp and not saw_seq_regression:
+        if (
+            self._deadline_monotonic - self._clock()
+            <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S
+        ):
+            self.record_abort(
+                "SEQUENCE_TIMEOUT",
+                "Map run deadline reached before post-command baseline frame arrived",
+                frame=last_rejected_frame,
+            )
+        elif saw_pre_ack_timestamp and not saw_seq_regression:
             self.record_abort(
                 MapErrorCode.STALE_MATCH_FRAME.value,
                 (
@@ -5060,6 +5312,9 @@ def execute_map_run(
             frame=entry_frame,
         )
 
+    # P0-2：将入口帧序号写入运行级高水位，防止后续出现早于入口帧的倒退帧
+    guarded_capture.observe_seq((entry_frame.session_gen, entry_frame.grab_seq))
+
     # 6. 逐边顺序执行（绝不重发、不切备选边、不重规划）
     for edge_idx, compiled_edge in enumerate(compiled_edges):
         edge = compiled_edge.edge
@@ -5572,11 +5827,11 @@ def execute_map_run(
 
         cmds_before_edge = guarded_transport.business_commands_sent
         guarded_transport.clear_edge_state()
-        guarded_transport.observe_seq(
+        guarded_transport.observe_pre_dispatch_seq(
             (pre_edge_frame.session_gen, pre_edge_frame.grab_seq)
         )
         if irrev_frame_for_hw is not None:
-            guarded_transport.observe_seq(
+            guarded_transport.observe_pre_dispatch_seq(
                 (irrev_frame_for_hw.session_gen, irrev_frame_for_hw.grab_seq)
             )
         if pre_dispatch_validator is not None:
@@ -5591,6 +5846,10 @@ def execute_map_run(
             expected_resolution=expected_resolution,
             max_frame_age_s=valid_max_frame_age,
             verify_max_frame_age_s=valid_max_frame_age,
+            frame_floor_getter=guarded_transport.get_verify_frame_floor,
+            stop_check=lambda: _is_stop_triggered(
+                stop_event, expected_stop_gen, stop_generation_getter
+            ),
             stop_event=stop_event,
             release_all_fn=release_all_fn,
             clock=clock,
@@ -5611,9 +5870,9 @@ def execute_map_run(
                 compiled_edge.steps[: edge_outcome.completed_steps]
             )[1]
             cmds_in_failed_step = max(0, cmds_in_edge - completed_hid_in_edge)
-            failed_step_may_effect = bool(
-                edge_outcome.may_have_taken_effect or cmds_in_failed_step > 0
-            )
+            # P2-2：以 _GuardedHidTransport 按 write_started 统计的实际写出数为准，
+            # 不再盲目继承 Phase 1 对写前 SERIAL_TIMEOUT 的保守 may_have_taken_effect 升级
+            failed_step_may_effect = cmds_in_failed_step > 0
 
             fail_status: Literal[
                 "blocked", "error", "timeout", "cancelled", "verify_failed"
@@ -5864,8 +6123,18 @@ def execute_map_run(
                 post_baseline_frame.session_gen,
                 post_baseline_frame.grab_seq,
             )
+            if (
+                guarded_transport.edge_high_water_seq is not None
+                and guarded_transport.edge_high_water_seq > baseline_seq
+            ):
+                baseline_seq = guarded_transport.edge_high_water_seq
         else:
             baseline_seq = (pre_edge_frame.session_gen, pre_edge_frame.grab_seq)
+            if (
+                guarded_transport.edge_high_water_seq is not None
+                and guarded_transport.edge_high_water_seq > baseline_seq
+            ):
+                baseline_seq = guarded_transport.edge_high_water_seq
 
         wait_res = wait_for_node_state(
             capture,

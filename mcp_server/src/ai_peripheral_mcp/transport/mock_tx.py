@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import threading
 import time
@@ -240,6 +241,7 @@ class MockTransport(HidTransport):
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
+        pre_write_check: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """编码校验单条 JSONL 指令、记录已发帧、联动 MockCapture 并返回标准回执。"""
         validate_command_envelope(cmd, params, timeout_s)
@@ -249,6 +251,7 @@ class MockTransport(HidTransport):
                 raise TransportError(
                     ErrorCode.SERIAL_DISCONNECTED,
                     "MockTransport is not connected; call connect() first",
+                    write_started=False,
                 )
 
             req_id = self._next_id
@@ -259,6 +262,9 @@ class MockTransport(HidTransport):
             # 强制走协议层 encode_jsonl，确保以 '\n' 结尾且线长 <= 512B
             raw_frame = encode_jsonl(payload)
             recorded_frame: dict[str, Any] = json.loads(raw_frame.decode("utf-8"))
+
+            if pre_write_check is not None:
+                pre_write_check()
 
             self._next_id += 1
             self.raw_frames.append(raw_frame)

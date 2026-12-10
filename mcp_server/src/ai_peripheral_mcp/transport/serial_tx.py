@@ -458,6 +458,7 @@ class SerialTransport(HidTransport):
         *,
         timeout_s: float | None = None,
         allow_pre_write_reconnect: bool = True,
+        pre_write_check: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """在已持有 ``self._lock`` 的前提下执行严格单次 JSONL 请求—回执交互（绝不重发已写出指令）。"""
         # 预校验 JSONL 可序列化性与 512B 帧长限制，避免非法负载消耗 _next_id 或触发无谓重连
@@ -523,6 +524,22 @@ class SerialTransport(HidTransport):
 
         # 最终编码校验先于递增 _next_id 与串口写入（兼容重连补发 release_all 后 id 位数增长的极端边界）
         raw_frame = encode_jsonl(payload)
+
+        # 写前线性化点：在所有写前准备/自动重连/清缓冲完成之后、真正写出任何字节之前调用 pre_write_check；
+        # 若检查失败，必须保持 write_started=False 并零字节写出。
+        if pre_write_check is not None:
+            try:
+                pre_write_check()
+            except TransportError as check_exc:
+                raise TransportError(
+                    check_exc.code,
+                    check_exc.message,
+                    may_have_taken_effect=False,
+                    release_all_attempted=check_exc.release_all_attempted,
+                    release_all_succeeded=check_exc.release_all_succeeded,
+                    write_started=False,
+                ) from check_exc
+
         self._next_id += 1
 
         # 阶段 2：写出 JSONL 帧并读取匹配 req_id 的单行回执；一旦进入 write()，指令即可能已送达固件生效，严禁重发
@@ -684,6 +701,7 @@ class SerialTransport(HidTransport):
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
+        pre_write_check: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """发送单条 JSONL 指令并同步等待匹配 ``id`` 的回执。
 
@@ -701,6 +719,7 @@ class SerialTransport(HidTransport):
                     params,
                     timeout_s=timeout_s,
                     allow_pre_write_reconnect=True,
+                    pre_write_check=pre_write_check,
                 )
             except TransportError as exc:
                 if exc.may_have_taken_effect and should_auto_release_on_error(cmd):
