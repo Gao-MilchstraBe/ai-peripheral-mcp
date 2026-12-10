@@ -2089,6 +2089,103 @@ def test_execute_map_run_shared_monotonic_deadline_and_slow_probe(
     assert tx_slow.business_commands == []
 
 
+def test_step_verify_uses_shared_deadline_error_priority(tmp_path: Path) -> None:
+    """步内 verify 横跨总截止时须报 SEQUENCE_TIMEOUT，不得降级为局部 WAIT_TIMEOUT。"""
+    verify = {
+        "mode": "template_present",
+        "anchor_id": "modal_header",
+        "settle_delay_ms": 0,
+        "poll_ms": 50,
+        "timeout_ms": 500,
+    }
+    steps = [
+        {"action": "click", "x": 100, "y": 100, "verify": verify},
+        {"action": "key_press", "keys": ["enter"]},
+    ]
+    snapshot, patches = _build_workflow_snapshot(
+        tmp_path,
+        extra_edges={
+            "click_verify_then_enter": {
+                "from_node": "order_form",
+                "to_node": "confirm_dialog",
+                "steps": steps,
+                "post_check": {"timeout_ms": 300, "poll_ms": 50, "settle_delay_ms": 0},
+            }
+        },
+    )
+    f_form = _render_scene(patches, ["form_header", "btn_open_confirm"])
+
+    # 1. 总预算 200ms 小于 verify 的 500ms 局部超时：总截止绑定 -> SEQUENCE_TIMEOUT
+    clock = FakeClock(43000.0)
+    cap = ProgrammableCapture(f_form, clock=clock)
+    tx = ScriptedTransport()
+    out = execute_map_run(
+        snapshot,
+        ["click_verify_then_enter"],
+        max_duration_s=0.2,
+        capture=cap,
+        transport=tx,
+        clock=clock,
+        sleep_fn=_sleep_and_tick(clock, cap),
+    )
+    assert out.ok is False
+    assert out.status == "timeout"
+    assert out.error_code == "SEQUENCE_TIMEOUT"
+    assert out.business_commands_sent == 1
+    assert [cmd for cmd, _ in tx.business_commands] == ["click"]
+
+    # 2. 总预算 1.0s 大于 verify 的 500ms 局部超时：局部超时绑定 -> WAIT_TIMEOUT
+    clock2 = FakeClock(44000.0)
+    cap2 = ProgrammableCapture(f_form, clock=clock2)
+    tx2 = ScriptedTransport()
+    out2 = execute_map_run(
+        snapshot,
+        ["click_verify_then_enter"],
+        max_duration_s=1.0,
+        capture=cap2,
+        transport=tx2,
+        clock=clock2,
+        sleep_fn=_sleep_and_tick(clock2, cap2),
+    )
+    assert out2.ok is False
+    assert out2.status == "verify_failed"
+    assert out2.error_code == "WAIT_TIMEOUT"
+    assert out2.business_commands_sent == 1
+    assert [cmd for cmd, _ in tx2.business_commands] == ["click"]
+
+
+def test_status_latency_cannot_start_capture_after_deadline(tmp_path: Path) -> None:
+    """transport.status() 阻塞耗尽总预算后，不得再启动入口抓帧或派发 HID。"""
+    snapshot, patches = _build_workflow_snapshot(tmp_path)
+    f_form = _render_scene(patches, ["form_header", "btn_open_confirm"])
+    clock = FakeClock(45000.0)
+    cap = ProgrammableCapture(f_form, clock=clock)
+
+    class _SlowStatusTransport(ScriptedTransport):
+        def status(self) -> TransportStatus:
+            clock.advance(0.25)
+            return super().status()
+
+    tx = _SlowStatusTransport()
+    out = execute_map_run(
+        snapshot,
+        ["open_confirm_only"],
+        max_duration_s=0.2,
+        capture=cap,
+        transport=tx,
+        clock=clock,
+        sleep_fn=_sleep_and_tick(clock, cap),
+    )
+    assert out.ok is False
+    assert out.status == "timeout"
+    assert out.error_code == "SEQUENCE_TIMEOUT"
+    assert out.business_commands_sent == 0
+    assert out.may_have_taken_effect is False
+    assert tx.business_commands == []
+    # 入口帧仅抓取一次；status 超预算后不得再发起 execute_sequence 的入口抓帧
+    assert cap.meta_calls == 1
+
+
 # ---------------------------------------------------------------------------
 # 11. P1-2 / P1-3 回归与多边不可逆、预检、type 分片急停
 # ---------------------------------------------------------------------------

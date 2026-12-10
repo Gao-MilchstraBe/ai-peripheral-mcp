@@ -527,6 +527,11 @@ def run_wait_for_condition(
     strict_map_mode = (
         max_frame_age_s is not None or strict_monotonic or stop_check is not None
     )
+    # 地图执行器传入的总截止时间若早于本等待自身的局部超时，则超时必须
+    # 归因为 SEQUENCE_TIMEOUT，而不是局部 WAIT_TIMEOUT。
+    shared_deadline_binds = (
+        deadline_monotonic is not None and deadline_monotonic <= local_deadline
+    )
 
     def _is_cancelled() -> bool:
         return (stop_event is not None and stop_event.is_set()) or (
@@ -885,6 +890,12 @@ def run_wait_for_condition(
         detail = (
             f"Timed out waiting for template {spec.template_id!r}; match remained ambiguous "
             f"(score={last_match.score:.4f}, second={last_match.second_best_score})"
+        )
+    elif strict_map_mode and shared_deadline_binds:
+        err_code = "SEQUENCE_TIMEOUT"
+        detail = (
+            f"Map run deadline reached after {(clock() - t_start) * 1000.0:.1f}ms "
+            f"waiting for {spec.mode}"
         )
     else:
         err_code = "WAIT_TIMEOUT"
@@ -1280,10 +1291,17 @@ def execute_sequence(
             rel_attempted, rel_succeeded = _do_release_if_needed(exc)
         diag_frame = frame if frame is not None else last_frame
         if diag_frame is None:
-            try:
-                diag_frame = capture.get_latest_frame_meta()
-            except Exception:
-                diag_frame = None
+            # 地图模式下总截止/急停已触发时绝不再发起诊断抓帧；Phase 1 默认行为不变。
+            skip_diag_capture = strict_map_mode and (
+                deadline - clock() <= _CLEANUP_RESERVE_S
+                or (stop_event is not None and stop_event.is_set())
+                or (stop_check is not None and stop_check())
+            )
+            if not skip_diag_capture:
+                try:
+                    diag_frame = capture.get_latest_frame_meta()
+                except Exception:
+                    diag_frame = None
         return SequenceOutcome(
             ok=False,
             status=status,
@@ -1354,6 +1372,11 @@ def execute_sequence(
                 may_have_taken_effect=False,
                 entry_failure=True,
             )
+        # status() 可能阻塞；返回后须再次复检急停/总截止，避免在已超预算时启动入口抓帧。
+        ok_gate, gate_err = _check_dispatch_gate(0, entry_failure=True)
+        if not ok_gate:
+            assert gate_err is not None
+            return gate_err
 
     if locked_resolution is not None:
         try:
@@ -1448,8 +1471,11 @@ def execute_sequence(
                     "timeout": "verify_failed",
                     "error": "error",
                 }
+                wait_status = status_map.get(wres.status, "verify_failed")
+                if wres.error_code == "SEQUENCE_TIMEOUT":
+                    wait_status = "timeout"
                 return _fail(
-                    status=status_map.get(wres.status, "verify_failed"),
+                    status=wait_status,
                     step_idx=step.index,
                     error_code=wres.error_code or "WAIT_FAILED",
                     message=wres.detail,
@@ -1793,8 +1819,11 @@ def execute_sequence(
                     "timeout": "verify_failed",
                     "error": "error",
                 }
+                verify_status = status_map2.get(vres.status, "verify_failed")
+                if vres.error_code == "SEQUENCE_TIMEOUT":
+                    verify_status = "timeout"
                 return _fail(
-                    status=status_map2.get(vres.status, "verify_failed"),
+                    status=verify_status,
                     step_idx=step.index,
                     error_code=vres.error_code or "VERIFY_FAILED",
                     message=f"Post-action verify failed at step {step.index}: {vres.detail}",

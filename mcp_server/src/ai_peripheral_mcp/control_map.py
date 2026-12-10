@@ -5153,6 +5153,24 @@ def execute_map_run(
         )
     last_frame = entry_frame
 
+    # 入口抓帧本身可能阻塞；返回后先复检急停/总截止，避免在已超预算后继续做节点检测。
+    if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+        return _make_failure(
+            status="cancelled",
+            error_code="CANCELLED",
+            message="Map run cancelled after entry frame capture",
+            failure_phase="start_node_check",
+            frame=entry_frame,
+        )
+    if deadline - clock() <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S:
+        return _make_failure(
+            status="timeout",
+            error_code="SEQUENCE_TIMEOUT",
+            message="Map run deadline reached during entry frame capture",
+            failure_phase="start_node_check",
+            frame=entry_frame,
+        )
+
     entry_res = (int(entry_bgr.shape[1]), int(entry_bgr.shape[0]))
     if entry_res != expected_resolution:
         return _make_failure(
