@@ -1215,7 +1215,6 @@ def _send_checked_hid(
             code,
             f"[{code.value}] {base_msg}",
             may_have_taken_effect=may_affect,
-            write_started=True,
         )
     return resp
 
@@ -1234,11 +1233,6 @@ def execute_sequence(
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] | None = None,
     started_monotonic: float | None = None,
-    pre_click_validator: Callable[
-        [CapturedFrame, TemplateMatchResult, ValidatedStep],
-        tuple[str, str] | None,
-    ]
-    | None = None,
     verify_max_frame_age_s: float | None = None,
     frame_floor_getter: Callable[[], tuple[int, int] | None] | None = None,
     stop_check: Callable[[], bool] | None = None,
@@ -1548,7 +1542,6 @@ def execute_sequence(
                                     may_have_taken_effect=True,
                                     release_all_attempted=exc.release_all_attempted,
                                     release_all_succeeded=exc.release_all_succeeded,
-                                    write_started=exc.write_started,
                                 )
                             raise exc
                         sent_chunks += 1
@@ -1731,48 +1724,6 @@ def execute_sequence(
                     ),
                     frame=match_frame,
                 )
-
-            if pre_click_validator is not None:
-                try:
-                    validation_err = pre_click_validator(match_frame, mres, step)
-                except Exception as exc:
-                    return _fail(
-                        status="error",
-                        step_idx=step.index,
-                        error_code="IRREVERSIBLE_GATE_BLOCKED",
-                        message=f"Pre-click validation raised an error: {exc}",
-                        frame=match_frame,
-                    )
-                if validation_err is not None:
-                    if (
-                        isinstance(validation_err, tuple)
-                        and len(validation_err) == 2
-                        and isinstance(validation_err[0], str)
-                        and isinstance(validation_err[1], str)
-                    ):
-                        val_code, val_msg = validation_err
-                    else:
-                        val_code = "IRREVERSIBLE_GATE_BLOCKED"
-                        val_msg = f"Pre-click validation rejected click: {validation_err!r}"
-                    return _fail(
-                        status="error",
-                        step_idx=step.index,
-                        error_code=val_code,
-                        message=val_msg,
-                        frame=match_frame,
-                    )
-                post_val_age = clock() - match_frame.captured_monotonic
-                if post_val_age > max_frame_age_s:
-                    return _fail(
-                        status="error",
-                        step_idx=step.index,
-                        error_code="STALE_MATCH_FRAME",
-                        message=(
-                            f"Matched frame age {post_val_age:.3f}s exceeds limit "
-                            f"{max_frame_age_s:.3f}s after pre-click validation"
-                        ),
-                        frame=match_frame,
-                    )
 
             # 若动作带 verify 且刚发生过停泊/匹配，将最新基线更新为紧邻点击前的状态
             if step.verify is not None:

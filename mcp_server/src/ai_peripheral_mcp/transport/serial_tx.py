@@ -157,14 +157,8 @@ class SerialPortLike(Protocol):
         """关闭底层串口流。"""
 
 
-_SERIAL_CLEANUP_RESERVE_S = 0.05
-_SERIAL_DEADLINE_EPSILON_S = 1e-9
-
-
 class SerialTransport(HidTransport):
     """ESP32-S3 UART0 JSONL 同步串口驱动。"""
-
-    supports_pre_write_check: bool = True
 
     def __init__(
         self,
@@ -176,7 +170,6 @@ class SerialTransport(HidTransport):
         serial_io: SerialPortLike | None = None,
         serial_factory: Callable[[], Any] | None = None,
         fault_injector: FaultInjector | None = None,
-        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not isinstance(port, str) or "\x00" in port:
             raise ValueError(
@@ -216,7 +209,6 @@ class SerialTransport(HidTransport):
         self._serial: SerialPortLike | None = serial_io
         self._active_session = False
         self._fault_injector: FaultInjector | None = fault_injector
-        self._clock: Callable[[], float] = clock
 
     @property
     def connected(self) -> bool:
@@ -326,7 +318,6 @@ class SerialTransport(HidTransport):
                 ErrorCode.SERIAL_DISCONNECTED,
                 f"[SERIAL_DISCONNECTED] Failed to open serial port {self._port!r}: {exc}",
                 may_have_taken_effect=False,
-                write_started=False,
             ) from exc
         except BaseException:
             if ser is not None:
@@ -348,7 +339,6 @@ class SerialTransport(HidTransport):
                 f"[SERIAL_DISCONNECTED] Serial port {self._port!r} disconnected and reconnect failed: "
                 f"{exc.message}",
                 may_have_taken_effect=False,
-                write_started=False,
             ) from exc
 
         rel_resp = self._release_all_locked()
@@ -357,7 +347,6 @@ class SerialTransport(HidTransport):
                 ErrorCode.SERIAL_DISCONNECTED,
                 f"[SERIAL_DISCONNECTED] Serial port {self._port!r} disconnected immediately after reconnect",
                 may_have_taken_effect=False,
-                write_started=False,
             )
         return rel_resp
 
@@ -382,7 +371,6 @@ class SerialTransport(HidTransport):
                         ErrorCode.SERIAL_DISCONNECTED,
                         f"[SERIAL_DISCONNECTED] Serial port {self._port!r} disconnected during initial release_all",
                         may_have_taken_effect=False,
-                        write_started=False,
                     )
                 return
 
@@ -421,32 +409,24 @@ class SerialTransport(HidTransport):
         必须先于 ``(serial.SerialException, OSError)`` 捕获，避免把超时误判为断连。
         """
         if isinstance(exc, TransportError):
-            resolved_write_started = (
-                exc.write_started
-                if exc.write_started is not None
-                else may_have_taken_effect
-            )
             return TransportError(
                 exc.code,
                 exc.message,
                 may_have_taken_effect=exc.may_have_taken_effect or may_have_taken_effect,
                 release_all_attempted=exc.release_all_attempted,
                 release_all_succeeded=exc.release_all_succeeded,
-                write_started=resolved_write_started,
             )
         if isinstance(exc, (TimeoutError, serial.SerialTimeoutException)):
             return TransportError(
                 ErrorCode.SERIAL_TIMEOUT,
                 f"[SERIAL_TIMEOUT] Command {cmd!r} (id={req_id}) timed out: {exc}",
                 may_have_taken_effect=may_have_taken_effect,
-                write_started=may_have_taken_effect,
             )
         if isinstance(exc, (serial.SerialException, OSError)):
             return TransportError(
                 ErrorCode.SERIAL_DISCONNECTED,
                 f"[SERIAL_DISCONNECTED] Serial I/O error on command {cmd!r} (id={req_id}): {exc}",
                 may_have_taken_effect=may_have_taken_effect,
-                write_started=may_have_taken_effect,
             )
         raise exc
 
@@ -466,9 +446,6 @@ class SerialTransport(HidTransport):
         *,
         timeout_s: float | None = None,
         allow_pre_write_reconnect: bool = True,
-        pre_write_check: Callable[[], None] | None = None,
-        deadline_monotonic: float | None = None,
-        final_write_guard: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """在已持有 ``self._lock`` 的前提下执行严格单次 JSONL 请求—回执交互（绝不重发已写出指令）。"""
         # 预校验 JSONL 可序列化性与 512B 帧长限制，避免非法负载消耗 _next_id 或触发无谓重连
@@ -485,7 +462,6 @@ class SerialTransport(HidTransport):
                     ErrorCode.SERIAL_DISCONNECTED,
                     "[SERIAL_DISCONNECTED] Serial port is not connected",
                     may_have_taken_effect=False,
-                    write_started=False,
                 )
 
         effective_timeout = (
@@ -534,96 +510,16 @@ class SerialTransport(HidTransport):
 
         # 最终编码校验先于递增 _next_id 与串口写入（兼容重连补发 release_all 后 id 位数增长的极端边界）
         raw_frame = encode_jsonl(payload)
-
-        # 写前线性化点：在所有写前准备/自动重连/清缓冲完成之后、真正写出任何字节之前调用 pre_write_check；
-        # 若检查失败，必须保持 write_started=False 并零字节写出。
-        if pre_write_check is not None:
-            try:
-                pre_write_check()
-            except TransportError as check_exc:
-                raise TransportError(
-                    check_exc.code,
-                    check_exc.message,
-                    may_have_taken_effect=False,
-                    release_all_attempted=check_exc.release_all_attempted,
-                    release_all_succeeded=check_exc.release_all_succeeded,
-                    write_started=False,
-                ) from check_exc
-
-        # P1-2：若传入绝对 deadline，在 pre_write_check 完成后、最后一次配置串口超时前按剩余预算收紧
-        assert self._serial is not None
-        if deadline_monotonic is not None:
-            remaining = (
-                deadline_monotonic
-                - self._clock()
-                - _SERIAL_CLEANUP_RESERVE_S
-                - _SERIAL_DEADLINE_EPSILON_S
-            )
-            if remaining <= 0.0:
-                raise TransportError(
-                    ErrorCode.SERIAL_TIMEOUT,
-                    f"[SEQUENCE_TIMEOUT] Deadline exceeded before writing {cmd!r}",
-                    may_have_taken_effect=False,
-                    write_started=False,
-                )
-            effective_timeout = min(effective_timeout, remaining)
-            try:
-                self._serial.timeout = effective_timeout
-                self._serial.write_timeout = effective_timeout
-            except BaseException as cfg_exc:
-                if _is_disconnect_io_error(cfg_exc) and self._owns_serial:
-                    self._close_serial_handle_locked()
-                raise self._classify_io_exception(
-                    cfg_exc,
-                    cmd=cmd,
-                    req_id=req_id,
-                    may_have_taken_effect=False,
-                ) from cfg_exc
-
-        # P0-1：最终轻量写前守卫——位于最后一次可阻塞串口超时配置之后、write() 之前，
-        # 仅复检 stop/代次/绝对截止/粘性 abort，失败必须保持 write_started=False 且零字节写出。
-        if final_write_guard is not None:
-            try:
-                final_write_guard()
-            except TransportError as guard_exc:
-                raise TransportError(
-                    guard_exc.code,
-                    guard_exc.message,
-                    may_have_taken_effect=False,
-                    release_all_attempted=guard_exc.release_all_attempted,
-                    release_all_succeeded=guard_exc.release_all_succeeded,
-                    write_started=False,
-                ) from guard_exc
-
         self._next_id += 1
 
         # 阶段 2：写出 JSONL 帧并读取匹配 req_id 的单行回执；一旦进入 write()，指令即可能已送达固件生效，严禁重发
-        now_stage2 = self._clock()
-        if deadline_monotonic is not None:
-            deadline = min(
-                now_stage2 + effective_timeout,
-                deadline_monotonic - _SERIAL_CLEANUP_RESERVE_S,
-            )
-        else:
-            deadline = now_stage2 + effective_timeout
+        assert self._serial is not None
+        deadline = time.monotonic() + effective_timeout
         max_stale_frames = 8
         stale_discarded = 0
 
         try:
             self._serial.write(raw_frame)
-            # P1-1：write() 完成后立即按绝对读取截止收紧 flush() 与首次 readline() 超时
-            if deadline_monotonic is not None:
-                rem_after_write = deadline - self._clock()
-                if rem_after_write <= _SERIAL_DEADLINE_EPSILON_S:
-                    raise TransportError(
-                        ErrorCode.SERIAL_TIMEOUT,
-                        f"[SERIAL_TIMEOUT] Deadline exceeded after writing {cmd!r} (id={req_id})",
-                        may_have_taken_effect=True,
-                        write_started=True,
-                    )
-                bounded_rem = min(effective_timeout, rem_after_write)
-                self._serial.write_timeout = bounded_rem
-                self._serial.timeout = bounded_rem
             self._serial.flush()
 
             injected_raw_line: bytes | None = None
@@ -648,27 +544,6 @@ class SerialTransport(HidTransport):
                 raw_line: Any = injected_raw_line
                 injected_raw_line = None
             else:
-                if deadline_monotonic is not None:
-                    rem_for_read = deadline - self._clock()
-                    if rem_for_read <= _SERIAL_DEADLINE_EPSILON_S:
-                        raise TransportError(
-                            ErrorCode.SERIAL_TIMEOUT,
-                            f"[SERIAL_TIMEOUT] Deadline exceeded before reading response "
-                            f"to {cmd!r} (id={req_id})",
-                            may_have_taken_effect=True,
-                            write_started=True,
-                        )
-                    try:
-                        self._serial.timeout = min(effective_timeout, rem_for_read)
-                    except BaseException as read_cfg_exc:
-                        if _is_disconnect_io_error(read_cfg_exc) and self._owns_serial:
-                            self._close_serial_handle_locked()
-                        raise self._classify_io_exception(
-                            read_cfg_exc,
-                            cmd=cmd,
-                            req_id=req_id,
-                            may_have_taken_effect=True,
-                        ) from read_cfg_exc
                 try:
                     raw_line = self._serial.readline(MAX_JSONL_BYTES + 1)
                 except BaseException as read_exc:
@@ -687,7 +562,6 @@ class SerialTransport(HidTransport):
                     f"[INVALID_JSON] Expected bytes from serial readline for {cmd!r} (id={req_id}), "
                     f"got {type(raw_line).__name__}",
                     may_have_taken_effect=True,
-                    write_started=True,
                 )
 
             raw_bytes = bytes(raw_line)
@@ -697,7 +571,6 @@ class SerialTransport(HidTransport):
                     f"[SERIAL_TIMEOUT] Waiting for response to {cmd!r} (id={req_id}) "
                     f"timed out after {effective_timeout:.3f}s",
                     may_have_taken_effect=True,
-                    write_started=True,
                 )
 
             # PySerial readline(MAX_JSONL_BYTES + 1) 在未超过长度上限却未读到 '\n' 时，表示半帧超时
@@ -707,7 +580,6 @@ class SerialTransport(HidTransport):
                     f"[SERIAL_TIMEOUT] Incomplete JSONL line before timeout for {cmd!r} "
                     f"(id={req_id}, {len(raw_bytes)} partial bytes)",
                     may_have_taken_effect=True,
-                    write_started=True,
                 )
 
             try:
@@ -718,7 +590,6 @@ class SerialTransport(HidTransport):
                     f"[{proto_exc.code.value}] Invalid response frame for {cmd!r} "
                     f"(id={req_id}): {proto_exc.message}",
                     may_have_taken_effect=True,
-                    write_started=True,
                 ) from proto_exc
 
             if resp.id == req_id:
@@ -732,14 +603,13 @@ class SerialTransport(HidTransport):
                 and stale_discarded < max_stale_frames
             ):
                 stale_discarded += 1
-                remaining = deadline - self._clock()
+                remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     raise TransportError(
                         ErrorCode.SERIAL_TIMEOUT,
                         f"[SERIAL_TIMEOUT] Timed out waiting for {cmd!r} (id={req_id}) "
                         f"after discarding stale response id={resp.id}",
                         may_have_taken_effect=True,
-                        write_started=True,
                     )
                 try:
                     self._serial.timeout = remaining
@@ -759,7 +629,6 @@ class SerialTransport(HidTransport):
                 f"[INVALID_JSON] Mismatched response id for {cmd!r}: "
                 f"expected id={req_id}, got id={resp.id!r}",
                 may_have_taken_effect=True,
-                write_started=True,
             )
 
     def _release_all_locked(self) -> TransportResponse | None:
@@ -796,9 +665,6 @@ class SerialTransport(HidTransport):
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
-        pre_write_check: Callable[[], None] | None = None,
-        deadline_monotonic: float | None = None,
-        final_write_guard: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """发送单条 JSONL 指令并同步等待匹配 ``id`` 的回执。
 
@@ -816,9 +682,6 @@ class SerialTransport(HidTransport):
                     params,
                     timeout_s=timeout_s,
                     allow_pre_write_reconnect=True,
-                    pre_write_check=pre_write_check,
-                    deadline_monotonic=deadline_monotonic,
-                    final_write_guard=final_write_guard,
                 )
             except TransportError as exc:
                 if exc.may_have_taken_effect and should_auto_release_on_error(cmd):
@@ -831,7 +694,6 @@ class SerialTransport(HidTransport):
                         release_all_succeeded=bool(
                             rel_resp is not None and rel_resp.ok
                         ),
-                        write_started=exc.write_started,
                     )
                 raise format_safety_transport_error(exc) from exc
 

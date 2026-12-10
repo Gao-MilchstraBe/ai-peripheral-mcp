@@ -114,14 +114,11 @@ def format_safety_transport_error(
     extra_context: str | None = None,
 ) -> TransportError:
     """在保留错误码与原始消息可匹配性的前提下，幂等补齐截屏确认与释放未送达提示。"""
-    if exc.write_started is False:
-        effective_may_have_taken_effect = False
-    else:
-        effective_may_have_taken_effect = (
-            exc.may_have_taken_effect
-            or force_screenshot_hint
-            or exc.code == ErrorCode.SERIAL_TIMEOUT
-        )
+    effective_may_have_taken_effect = (
+        exc.may_have_taken_effect
+        or force_screenshot_hint
+        or exc.code == ErrorCode.SERIAL_TIMEOUT
+    )
 
     notes: list[str] = []
     if extra_context and extra_context not in exc.message:
@@ -150,7 +147,6 @@ def format_safety_transport_error(
         may_have_taken_effect=effective_may_have_taken_effect,
         release_all_attempted=exc.release_all_attempted,
         release_all_succeeded=exc.release_all_succeeded,
-        write_started=exc.write_started,
     )
 
 
@@ -169,9 +165,6 @@ class TransportStatus:
 class HidTransport(ABC):
     """控制机到 ESP32-S3 的指令传输抽象。"""
 
-    # 仅在实现确实于真正写出底层字节之前调用 pre_write_check 时设为 True（不可逆边门禁依赖）
-    supports_pre_write_check: bool = False
-
     @abstractmethod
     def connect(self) -> None:
         """建立连接（real 模式须先设 DTR/RTS=False 再 open，且连上后补发 release_all）。"""
@@ -187,17 +180,11 @@ class HidTransport(ABC):
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
-        pre_write_check: Callable[[], None] | None = None,
-        deadline_monotonic: float | None = None,
-        final_write_guard: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """发送单条 JSONL 指令并同步等待回执。
 
         注意：非幂等指令超时或异常时绝不可自动重发；
         若 cmd 属于 PRESS_STATE_COMMANDS，异常后立即触发有限次重试的 release_all。
-        可选 ``pre_write_check`` 在所有写前准备/重连完成后调用（可阻塞）；
-        可选 ``deadline_monotonic`` 用于在 hook 完成后重新按绝对截止时间收紧读写超时；
-        可选 ``final_write_guard`` 在最后一次串口超时配置之后、真正写出字节之前做轻量复检。
         """
 
     @abstractmethod

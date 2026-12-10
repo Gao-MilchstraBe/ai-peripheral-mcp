@@ -20,7 +20,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 import hashlib
-import inspect
 import json
 import math
 import os
@@ -52,7 +51,6 @@ from ai_peripheral_mcp.protocol import (
     ProtocolError,
     TransportError,
     TransportResponse,
-    norm_to_hid,
     region_to_pixel_box,
     validate_region,
 )
@@ -82,7 +80,6 @@ from ai_peripheral_mcp.vision import (
     decode_template_bytes,
     encode_template_png,
     match_template,
-    pixel_to_norm,
 )
 
 SCHEMA_VERSION = 1
@@ -4295,37 +4292,13 @@ class _GuardedCapture(ScreenCapture):
         return frame
 
 
-def _transport_supports_irreversible_write_gate(
-    transport: HidTransport,
-) -> tuple[bool, str]:
-    """P1-2：不可逆边既校验 supports_pre_write_check 能力标记，也校验绑定 send_command 实际签名。"""
-    if getattr(transport, "supports_pre_write_check", False) is not True:
-        return (False, "supports_pre_write_check_false")
-    try:
-        sig = inspect.signature(transport.send_command)
-    except (TypeError, ValueError):
-        return (False, "send_command_signature_uninspectable")
-    has_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-    required_params = ("pre_write_check", "deadline_monotonic", "final_write_guard")
-    missing = [
-        name
-        for name in required_params
-        if name not in sig.parameters and not has_var_kw
-    ]
-    if missing:
-        return (False, f"send_command_missing_params:{','.join(missing)}")
-    return (True, "ok")
-
-
 class _GuardedHidTransport(HidTransport):
-    """在每次业务 ``send_command`` 前后实施取消/代次/截止时间/分辨率/帧年龄/不可逆校验并统计实际写出数。
+    """在每次业务 ``send_command`` 前后实施取消/代次/截止时间/分辨率/帧年龄校验并统计实际写出数。
 
     - 不拦截或改变 ``status()`` 与 ``release_all_best_effort()``；
     - ``ping`` / ``release_all`` 不计入 ``business_commands_sent``；
     - 凡 ``inner.send_command`` 正常返回（无论 ``resp.ok`` 真假）均计为已写出业务命令；
-    - ``TransportError`` 计数遵循 ``write_started``（True 计入，False 绝不计入，None 时回退到 ``may_have_taken_effect is True``）；
+    - ``TransportError`` 仅在 ``exc.may_have_taken_effect is True`` 时计入业务命令并标记可能生效；
     - 回执后基线只接受严格新于 ``pre_dispatch_seq`` 与边级高水位且捕获时间不早于回执的新帧。
     """
 
@@ -4356,11 +4329,6 @@ class _GuardedHidTransport(HidTransport):
         self.business_commands_sent = 0
         self.transport_may_have_taken_effect = False
         self.last_post_cmd_frame: CapturedFrame | None = None
-        self._pending_match_frame: CapturedFrame | None = None
-        self._pre_dispatch_validator: (
-            Callable[[str, dict[str, Any] | None, CapturedFrame], tuple[str, str] | None]
-            | None
-        ) = None
         self._edge_high_water_seq: tuple[int, int] | None = None
         self._last_pre_dispatch_high_water: tuple[int, int] | None = None
         self.pre_dispatch_aborted = False
@@ -4368,26 +4336,6 @@ class _GuardedHidTransport(HidTransport):
         self.abort_message: str | None = None
         self.abort_frame: CapturedFrame | None = None
         self.abort_diagnostics: dict[str, Any] = {}
-        self.supports_pre_write_check = _transport_supports_irreversible_write_gate(inner)[0]
-        try:
-            sig = inspect.signature(inner.send_command)
-            has_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in sig.parameters.values()
-            )
-            self._inner_accepts_pre_write_check = (
-                "pre_write_check" in sig.parameters or has_var_kw
-            )
-            self._inner_accepts_deadline_monotonic = (
-                "deadline_monotonic" in sig.parameters or has_var_kw
-            )
-            self._inner_accepts_final_write_guard = (
-                "final_write_guard" in sig.parameters or has_var_kw
-            )
-        except (TypeError, ValueError):
-            self._inner_accepts_pre_write_check = False
-            self._inner_accepts_deadline_monotonic = False
-            self._inner_accepts_final_write_guard = False
 
     def record_abort(
         self,
@@ -4405,10 +4353,8 @@ class _GuardedHidTransport(HidTransport):
         self.abort_diagnostics = dict(diagnostics) if diagnostics else {}
 
     def clear_edge_state(self) -> None:
-        """只清理边内基线、高水位与不可逆校验器，绝不清除运行级粘性 abort。"""
+        """只清理边内基线与高水位，绝不清除运行级粘性 abort。"""
         self.last_post_cmd_frame = None
-        self._pending_match_frame = None
-        self._pre_dispatch_validator = None
         self._edge_high_water_seq = None
         self._last_pre_dispatch_high_water = None
         self.pre_dispatch_aborted = False
@@ -4447,20 +4393,6 @@ class _GuardedHidTransport(HidTransport):
     def edge_high_water_seq(self) -> tuple[int, int] | None:
         return self._edge_high_water_seq
 
-    def set_pending_match_frame(self, frame: CapturedFrame | None) -> None:
-        self._pending_match_frame = frame
-        if frame is not None:
-            self.observe_seq((frame.session_gen, frame.grab_seq))
-
-    def set_pre_dispatch_validator(
-        self,
-        validator: Callable[
-            [str, dict[str, Any] | None, CapturedFrame], tuple[str, str] | None
-        ]
-        | None,
-    ) -> None:
-        self._pre_dispatch_validator = validator
-
     def connect(self) -> None:
         self._inner.connect()
 
@@ -4484,7 +4416,6 @@ class _GuardedHidTransport(HidTransport):
             ErrorCode.INVALID_ARG,
             message,
             may_have_taken_effect=False,
-            write_started=False,
         )
         if cause is not None:
             raise exc from cause
@@ -4538,27 +4469,9 @@ class _GuardedHidTransport(HidTransport):
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
-        pre_write_check: Callable[[], None] | None = None,
-        deadline_monotonic: float | None = None,
-        final_write_guard: Callable[[], None] | None = None,
     ) -> TransportResponse:
         if cmd in _NON_BUSINESS_COMMANDS:
-            extra_kw: dict[str, Any] = {}
-            if self._inner_accepts_pre_write_check:
-                extra_kw["pre_write_check"] = pre_write_check
-            elif pre_write_check is not None:
-                pre_write_check()
-            if self._inner_accepts_deadline_monotonic:
-                extra_kw["deadline_monotonic"] = deadline_monotonic
-            if self._inner_accepts_final_write_guard:
-                extra_kw["final_write_guard"] = final_write_guard
-            elif final_write_guard is not None:
-                final_write_guard()
-            return self._inner.send_command(cmd, params, timeout_s=timeout_s, **extra_kw)
-
-        pending_match = self._pending_match_frame if cmd == "click" else None
-        if cmd == "click":
-            self._pending_match_frame = None
+            return self._inner.send_command(cmd, params, timeout_s=timeout_s)
 
         self._check_pre_dispatch_guards()
 
@@ -4571,11 +4484,7 @@ class _GuardedHidTransport(HidTransport):
             and (t_before_probe - pre_probe_frame.captured_monotonic)
             <= self._max_frame_age_s
         )
-        watched_frame = (
-            pending_match
-            if pending_match is not None
-            else (pre_probe_frame if pre_probe_was_fresh else None)
-        )
+        watched_frame = pre_probe_frame if pre_probe_was_fresh else None
         latest_pre_dispatch_seq: list[tuple[int, int] | None] = [None]
 
         def _probe_and_validate() -> float:
@@ -4631,159 +4540,25 @@ class _GuardedHidTransport(HidTransport):
                         },
                     )
                     self._raise_pre_dispatch_abort(msg)
-
-            # P0-A：不可逆点击在当前 probe 帧上原子校验节点+锚点+精确 HID 坐标
-            if self._pre_dispatch_validator is not None:
-                try:
-                    val_err = self._pre_dispatch_validator(cmd, params, probe_frame)
-                except Exception as exc:
-                    msg = f"Pre-dispatch validation raised an error: {exc}"
-                    self.record_abort(
-                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                        msg,
-                        frame=probe_frame,
-                    )
-                    self._raise_pre_dispatch_abort(msg, cause=exc)
-                if val_err is not None:
-                    if (
-                        isinstance(val_err, tuple)
-                        and len(val_err) == 2
-                        and isinstance(val_err[0], str)
-                        and isinstance(val_err[1], str)
-                    ):
-                        val_code, val_msg = val_err
-                    else:
-                        val_code = MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value
-                        val_msg = f"Pre-dispatch validation rejected command: {val_err!r}"
-                    self.record_abort(val_code, val_msg, frame=probe_frame)
-                    self._raise_pre_dispatch_abort(val_msg)
-
-                remaining = self._check_pre_dispatch_guards()
-                probe_age = self._clock() - probe_frame.captured_monotonic
-                if probe_age > self._max_frame_age_s:
-                    msg = (
-                        f"Pre-dispatch probe frame age {probe_age:.3f}s exceeds limit "
-                        f"{self._max_frame_age_s:.3f}s after validation"
-                    )
-                    self._capture.record_abort(
-                        MapErrorCode.STALE_MATCH_FRAME.value,
-                        msg,
-                        frame=probe_frame,
-                        diagnostics={
-                            "frame_age_s": round(probe_age, 4),
-                            "max_frame_age_s": self._max_frame_age_s,
-                        },
-                    )
-                    self.record_abort(
-                        MapErrorCode.STALE_MATCH_FRAME.value,
-                        msg,
-                        frame=probe_frame,
-                        diagnostics={
-                            "frame_age_s": round(probe_age, 4),
-                            "max_frame_age_s": self._max_frame_age_s,
-                        },
-                    )
-                    self._raise_pre_dispatch_abort(msg)
-                if cmd == "click" and watched_frame is not None:
-                    watched_age = self._clock() - watched_frame.captured_monotonic
-                    if watched_age > self._max_frame_age_s:
-                        msg = (
-                            f"Matched frame age {watched_age:.3f}s exceeds limit "
-                            f"{self._max_frame_age_s:.3f}s after pre-dispatch validation"
-                        )
-                        self._capture.record_abort(
-                            MapErrorCode.STALE_MATCH_FRAME.value,
-                            msg,
-                            frame=watched_frame,
-                            diagnostics={
-                                "frame_age_s": round(watched_age, 4),
-                                "max_frame_age_s": self._max_frame_age_s,
-                            },
-                        )
-                        self.record_abort(
-                            MapErrorCode.STALE_MATCH_FRAME.value,
-                            msg,
-                            frame=watched_frame,
-                            diagnostics={
-                                "frame_age_s": round(watched_age, 4),
-                                "max_frame_age_s": self._max_frame_age_s,
-                            },
-                        )
-                        self._raise_pre_dispatch_abort(msg)
             return remaining
 
-        # 入口先做一次 probe + 校验以快速失败并按真实剩余总预算收紧 timeout_s
+        # 派发前 probe + 校验，并按真实剩余总预算收紧 timeout_s；
+        # 校验通过后立即调用 inner.send_command 作为可逆路径的派发线性化点
         remaining_s = _probe_and_validate()
         effective_timeout_s = (
             remaining_s if timeout_s is None else min(float(timeout_s), remaining_s)
         )
 
-        # P0-1：实际写前线性化点闭包——在串口完成写前准备/自动重连/release_all 之后、
-        # self._serial.write() 之前再次执行急停/代次/截止/分辨率/高水位复检（不可逆 click 重跑全校验）
-        def _final_pre_write_check() -> None:
-            if pre_write_check is not None:
-                pre_write_check()
-            _probe_and_validate()
-
-        # P0-1：最终轻量写前守卫——仅复检 stop/代次/绝对截止/粘性 abort，不做抓帧或视觉匹配，
-        # 在串口最后一次可阻塞 timeout/write_timeout 配置之后、write() 之前执行。
-        def _lightweight_final_write_guard() -> None:
-            if final_write_guard is not None:
-                final_write_guard()
-            self._check_pre_dispatch_guards()
-
-        # P1-2：计算底层 transport 时钟域下的绝对 deadline，确保 pre_write_check 耗时计入串口预算
-        effective_abs_deadline = (
-            min(self._deadline_monotonic, deadline_monotonic)
-            if deadline_monotonic is not None
-            else self._deadline_monotonic
-        )
-        inner_clock = getattr(self._inner, "_clock", None)
-        if inner_clock is self._clock or (
-            inner_clock is None and self._clock is time.monotonic
-        ):
-            tx_deadline = effective_abs_deadline
-        else:
-            ref_clock = inner_clock if callable(inner_clock) else time.monotonic
-            tx_deadline = ref_clock() + max(0.0, effective_abs_deadline - self._clock())
-
         try:
-            call_kw: dict[str, Any] = {}
-            if self._inner_accepts_pre_write_check:
-                call_kw["pre_write_check"] = _final_pre_write_check
-            else:
-                _final_pre_write_check()
-            if self._inner_accepts_deadline_monotonic:
-                call_kw["deadline_monotonic"] = tx_deadline
-            if self._inner_accepts_final_write_guard:
-                call_kw["final_write_guard"] = _lightweight_final_write_guard
-            else:
-                _lightweight_final_write_guard()
             resp = self._inner.send_command(
                 cmd,
                 params,
                 timeout_s=effective_timeout_s,
-                **call_kw,
             )
         except TransportError as exc:
-            # P1-D：优先按 write_started 判定是否实际进入底层写出；None 时回退到 may_have_taken_effect
-            if exc.write_started is True or (
-                exc.write_started is None and exc.may_have_taken_effect is True
-            ):
+            if exc.may_have_taken_effect is True:
                 self.business_commands_sent += 1
                 self.transport_may_have_taken_effect = True
-            elif exc.write_started is False and (
-                "[SEQUENCE_TIMEOUT]" in exc.message
-                or (
-                    self._deadline_monotonic - self._clock()
-                    <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S
-                )
-            ):
-                self.record_abort(
-                    "SEQUENCE_TIMEOUT",
-                    exc.message or "Map run deadline exceeded before serial write",
-                )
-                self.pre_dispatch_aborted = True
             raise
 
         # 只要 inner.send_command 正常返回（无论 resp.ok 真假），命令均已实际写出
@@ -5307,6 +5082,8 @@ def execute_map_run(
         )
 
     # 3. 静态不可逆门禁与 revision 绑定校验（0 HID）
+    # PR2 仅交付可逆显式边执行；凡路径含任一不可逆边（edge.irreversible 或 to_node.irreversible），
+    # 无论授权参数是否提供均静态阻断（不可逆执行与串口写前门禁拆到后续 PR）。
     irrev_indices = [
         idx
         for idx, ce in enumerate(compiled_edges)
@@ -5315,141 +5092,24 @@ def execute_map_run(
     if irrev_indices:
         blocked = [compiled_edges[idx].edge.edge_id for idx in irrev_indices]
         safe_prefix = [ce.edge.edge_id for ce in compiled_edges[: irrev_indices[0]]]
-        if len(irrev_indices) > 1 or irrev_indices[0] != total_edges - 1:
-            return _make_failure(
-                status="blocked",
-                error_code=MapErrorCode.IRREVERSIBLE_NOT_TERMINAL.value,
-                message=(
-                    "At most one irreversible edge is allowed and it must be the "
-                    f"final edge of the path (blocked={blocked})"
-                ),
-                failure_phase="gate",
-                blocked_edges=blocked,
-                safe_prefix_edges=safe_prefix,
-                diagnostics={
-                    "irreversible_indices": irrev_indices,
-                    "blocked_edges": blocked,
-                    "safe_prefix_edges": safe_prefix,
-                },
-            )
-
-        irrev_edge = compiled_edges[-1].edge
-        if (
-            len(irrev_edge.steps) != 1
-            or irrev_edge.steps[0].get("action") != "locate_and_click"
-            or bool(irrev_edge.params)
-        ):
-            raise ControlMapError(
-                MapErrorCode.INVALID_ARG,
-                f"Irreversible edge {irrev_edge.edge_id!r} must have exactly one "
-                "'locate_and_click' step and no text params",
-            )
-
-        irrev_clicks = compiled_edges[-1].steps[0].params.get("clicks", 1)
-        if irrev_clicks != 1:
-            return _make_failure(
-                status="blocked",
-                error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                message=(
-                    f"Irreversible edge {irrev_edge.edge_id!r} requires clicks == 1 "
-                    f"so every physical click is individually gated (got clicks={irrev_clicks!r})"
-                ),
-                failure_phase="gate",
-                blocked_edges=blocked,
-                safe_prefix_edges=safe_prefix,
-                diagnostics={
-                    "reason": "irreversible_multi_click_disallowed",
-                    "expected_clicks": 1,
-                    "configured_clicks": irrev_clicks,
-                    "policy": "Each physical click on an irreversible edge must pass an individual gate",
-                },
-            )
-
-        # P1-2 / P1-3：不可逆边强制要求底层传输声明 supports_pre_write_check=True 且绑定
-        # send_command 实际签名接受 pre_write_check / deadline_monotonic / final_write_guard
-        gate_supported, gate_reason = _transport_supports_irreversible_write_gate(
-            transport
+        return _make_failure(
+            status="blocked",
+            error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+            message=(
+                f"Irreversible edge execution is disabled in PR2 (blocked={blocked}); "
+                "irreversible execution and serial pre-write gating are deferred to a follow-up PR"
+            ),
+            failure_phase="gate",
+            blocked_edges=blocked,
+            safe_prefix_edges=safe_prefix,
+            diagnostics={
+                "reason": "irreversible_disabled_in_pr2",
+                "irreversible_indices": irrev_indices,
+                "blocked_edges": blocked,
+                "safe_prefix_edges": safe_prefix,
+            },
         )
-        if not gate_supported:
-            return _make_failure(
-                status="blocked",
-                error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                message=(
-                    f"Irreversible edge {irrev_edge.edge_id!r} requires a transport "
-                    "supporting pre_write_check, deadline_monotonic, and final_write_guard "
-                    f"({gate_reason})"
-                ),
-                failure_phase="gate",
-                blocked_edges=blocked,
-                safe_prefix_edges=safe_prefix,
-                diagnostics={
-                    "reason": "transport_missing_pre_write_check",
-                    "detail_reason": gate_reason,
-                    "transport_type": type(transport).__name__,
-                },
-            )
-
-        if allow_irreversible is not True:
-            return _make_failure(
-                status="blocked",
-                error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                message=(
-                    f"Irreversible edge {irrev_edge.edge_id!r} requires "
-                    "allow_irreversible=True, exact confirm_irreversible_edges, "
-                    "and confirm_map_revision"
-                ),
-                failure_phase="gate",
-                blocked_edges=blocked,
-                safe_prefix_edges=safe_prefix,
-                diagnostics={"reason": "allow_irreversible_false"},
-            )
-        if confirm_irreversible_edges != [irrev_edge.edge_id]:
-            return _make_failure(
-                status="blocked",
-                error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                message=(
-                    f"confirm_irreversible_edges must equal [{irrev_edge.edge_id!r}], "
-                    f"got {confirm_irreversible_edges!r}"
-                ),
-                failure_phase="gate",
-                blocked_edges=blocked,
-                safe_prefix_edges=safe_prefix,
-                diagnostics={
-                    "reason": "confirm_irreversible_edges_mismatch",
-                    "expected_confirm_edges": [irrev_edge.edge_id],
-                    "provided_confirm_edges": confirm_irreversible_edges,
-                },
-            )
-        if confirm_map_revision is None:
-            return _make_failure(
-                status="blocked",
-                error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                message=(
-                    f"Irreversible edge {irrev_edge.edge_id!r} requires "
-                    "confirm_map_revision matching the loaded snapshot revision"
-                ),
-                failure_phase="gate",
-                blocked_edges=blocked,
-                safe_prefix_edges=safe_prefix,
-                diagnostics={"reason": "confirm_map_revision_missing"},
-            )
-        if confirm_map_revision != snapshot.revision:
-            return _make_failure(
-                status="blocked",
-                error_code=MapErrorCode.MAP_REVISION_MISMATCH.value,
-                message=(
-                    f"confirm_map_revision {confirm_map_revision!r} does not match "
-                    f"loaded snapshot revision {snapshot.revision!r}"
-                ),
-                failure_phase="gate",
-                blocked_edges=blocked,
-                safe_prefix_edges=safe_prefix,
-                diagnostics={
-                    "expected_revision": snapshot.revision,
-                    "provided_revision": confirm_map_revision,
-                },
-            )
-    elif confirm_map_revision is not None and confirm_map_revision != snapshot.revision:
+    if confirm_map_revision is not None and confirm_map_revision != snapshot.revision:
         return _make_failure(
             status="blocked",
             error_code=MapErrorCode.MAP_REVISION_MISMATCH.value,
@@ -5643,451 +5303,12 @@ def execute_map_run(
                 )
             last_frame = pre_edge_frame
 
-        # 不可逆末边执行前：先用同一张新鲜帧做入口预检（避免连 park_cursor move 也误发），
-        # 同时在 execute_sequence 实际点击派发点通过 pre_click_validator 绑定到实际匹配帧，
-        # 并在最终派发前 probe 通过 pre_dispatch_validator 绑定节点+锚点+精确 HID 坐标。
-        irrev_click_diag: dict[str, Any] = {}
-        pre_click_validator: (
-            Callable[[CapturedFrame, TemplateMatchResult, ValidatedStep], tuple[str, str] | None]
-            | None
-        ) = None
-        pre_dispatch_validator: (
-            Callable[[str, dict[str, Any] | None, CapturedFrame], tuple[str, str] | None]
-            | None
-        ) = None
-        irrev_frame_for_hw: CapturedFrame | None = None
-
-        if is_irrev:
-            irrev_frame = pre_edge_frame
-            irrev_bgr = pre_edge_bgr
-            if clock() - irrev_frame.captured_monotonic > valid_max_frame_age:
-                try:
-                    irrev_frame = guarded_capture.get_latest_frame_meta()
-                    irrev_bgr = frame_to_bgr_array(irrev_frame.frame)
-                except Exception as exc:
-                    sticky = _sticky_abort()
-                    if sticky is not None:
-                        s_code, s_msg, s_diag, s_frame = sticky
-                        return _make_failure(
-                            status=_status_for_abort_code(s_code),
-                            error_code=s_code,
-                            message=s_msg,
-                            failure_phase="gate",
-                            failed_edge_index=edge_idx,
-                            failed_edge_id=edge.edge_id,
-                            blocked_edges=[edge.edge_id],
-                            safe_prefix_edges=planned_edges[:edge_idx],
-                            diagnostics=s_diag,
-                            frame=s_frame,
-                        )
-                    return _make_failure(
-                        status="error",
-                        error_code="CAPTURE_ERROR",
-                        message=(
-                            f"Failed to capture fresh frame for irreversible edge "
-                            f"{edge.edge_id!r}: {exc}"
-                        ),
-                        failure_phase="gate",
-                        failed_edge_index=edge_idx,
-                        failed_edge_id=edge.edge_id,
-                        blocked_edges=[edge.edge_id],
-                        safe_prefix_edges=planned_edges[:edge_idx],
-                    )
-                last_frame = irrev_frame
-            irrev_frame_for_hw = irrev_frame
-
-            irrev_detection = detect_current_node(irrev_bgr, snapshot)
-            irrev_from_eval = irrev_detection.evaluations[edge.from_node]
-            if (
-                not irrev_from_eval.matched
-                or irrev_detection.status != "matched"
-                or irrev_detection.node_id != edge.from_node
-            ):
-                return _make_failure(
-                    status="blocked",
-                    error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                    message=(
-                        f"Irreversible edge {edge.edge_id!r} pre-dispatch check failed: "
-                        f"from_node {edge.from_node!r} not uniquely matched "
-                        f"(matched_nodes={list(irrev_detection.matched_nodes)})"
-                    ),
-                    failure_phase="gate",
-                    failed_edge_index=edge_idx,
-                    failed_edge_id=edge.edge_id,
-                    blocked_edges=[edge.edge_id],
-                    safe_prefix_edges=planned_edges[:edge_idx],
-                    diagnostics={
-                        "reason": "from_node_not_uniquely_matched",
-                        "expected_node": edge.from_node,
-                        "matched_nodes": list(irrev_detection.matched_nodes),
-                        "target_anchor_scores": _anchor_scores_summary(irrev_from_eval),
-                    },
-                    frame=irrev_frame,
-                )
-
-            click_step = compiled_edge.steps[0]
-            assert click_step.loaded_template is not None
-            target_match = match_template(
-                irrev_bgr,
-                click_step.loaded_template.image_bgr,
-                search_region=click_step.params["search_region"],
-                threshold=click_step.params["threshold"],
-                ambiguity_margin=click_step.params["ambiguity_margin"],
-            )
-            if target_match.status != "found" or target_match.center_pixel is None:
-                return _make_failure(
-                    status="blocked",
-                    error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                    message=(
-                        f"Irreversible edge {edge.edge_id!r} pre-dispatch check failed: "
-                        f"target anchor {click_step.params['template_id']!r} status="
-                        f"{target_match.status!r} (score={target_match.score:.4f})"
-                    ),
-                    failure_phase="gate",
-                    failed_edge_index=edge_idx,
-                    failed_edge_id=edge.edge_id,
-                    blocked_edges=[edge.edge_id],
-                    safe_prefix_edges=planned_edges[:edge_idx],
-                    diagnostics={
-                        "reason": "target_anchor_not_found",
-                        "expected_node": edge.from_node,
-                        "anchor_id": click_step.params["template_id"],
-                        "match_status": target_match.status,
-                        "score": round(target_match.score, 5),
-                        "second_best_score": (
-                            round(target_match.second_best_score, 5)
-                            if target_match.second_best_score is not None
-                            else None
-                        ),
-                    },
-                    frame=irrev_frame,
-                )
-
-            target_px = target_match.center_pixel[0] + click_step.params["offset_px_x"]
-            target_py = target_match.center_pixel[1] + click_step.params["offset_px_y"]
-            if (
-                target_px < 0
-                or target_px >= target_match.frame_width
-                or target_py < 0
-                or target_py >= target_match.frame_height
-            ):
-                return _make_failure(
-                    status="blocked",
-                    error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                    message=(
-                        f"Irreversible edge {edge.edge_id!r} click target "
-                        f"({target_px}, {target_py}) falls outside frame "
-                        f"{target_match.frame_width}x{target_match.frame_height}"
-                    ),
-                    failure_phase="gate",
-                    failed_edge_index=edge_idx,
-                    failed_edge_id=edge.edge_id,
-                    blocked_edges=[edge.edge_id],
-                    safe_prefix_edges=planned_edges[:edge_idx],
-                    diagnostics={
-                        "reason": "target_offset_out_of_bounds",
-                        "target_pixel": [target_px, target_py],
-                    },
-                    frame=irrev_frame,
-                )
-
-            def _validate_irreversible_click(
-                match_frame: CapturedFrame,
-                _mres: TemplateMatchResult,
-                _step: ValidatedStep,
-                *,
-                _edge: EdgeSpec = edge,
-                _diag_out: dict[str, Any] = irrev_click_diag,
-            ) -> tuple[str, str] | None:
-                sticky_now = _sticky_abort()
-                if sticky_now is not None:
-                    return (sticky_now[0], sticky_now[1])
-                if _is_stop_triggered(
-                    stop_event, expected_stop_gen, stop_generation_getter
-                ):
-                    guarded_capture.record_abort(
-                        "CANCELLED",
-                        f"Map run cancelled before irreversible click on {_edge.edge_id!r}",
-                        frame=match_frame,
-                    )
-                    return (
-                        "CANCELLED",
-                        f"Map run cancelled before irreversible click on {_edge.edge_id!r}",
-                    )
-                if deadline - clock() <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S:
-                    return (
-                        "SEQUENCE_TIMEOUT",
-                        f"Map run exceeded time budget ({effective_max_duration:.2f}s) "
-                        f"before irreversible click on {_edge.edge_id!r}",
-                    )
-                match_age = clock() - match_frame.captured_monotonic
-                if match_age > valid_max_frame_age:
-                    msg = (
-                        f"Irreversible match frame age {match_age:.3f}s exceeds limit "
-                        f"{valid_max_frame_age:.3f}s"
-                    )
-                    guarded_capture.record_abort(
-                        MapErrorCode.STALE_MATCH_FRAME.value,
-                        msg,
-                        frame=match_frame,
-                        diagnostics={
-                            "frame_age_s": round(match_age, 4),
-                            "max_frame_age_s": valid_max_frame_age,
-                        },
-                    )
-                    return (MapErrorCode.STALE_MATCH_FRAME.value, msg)
-
-                match_bgr = frame_to_bgr_array(match_frame.frame)
-                match_res = (int(match_bgr.shape[1]), int(match_bgr.shape[0]))
-                if match_res != expected_resolution:
-                    msg = (
-                        f"Frame resolution changed to {match_res[0]}x{match_res[1]} "
-                        f"before irreversible click on {_edge.edge_id!r}"
-                    )
-                    guarded_capture.record_abort(
-                        MapErrorCode.RESOLUTION_CHANGED.value,
-                        msg,
-                        frame=match_frame,
-                        diagnostics={
-                            "expected_resolution": list(expected_resolution),
-                            "actual_resolution": list(match_res),
-                        },
-                    )
-                    return (MapErrorCode.RESOLUTION_CHANGED.value, msg)
-
-                detection = detect_current_node(match_bgr, snapshot)
-                from_eval = detection.evaluations[_edge.from_node]
-                if (
-                    not from_eval.matched
-                    or detection.status != "matched"
-                    or detection.node_id != _edge.from_node
-                ):
-                    _diag_out.clear()
-                    _diag_out.update(
-                        {
-                            "reason": "match_frame_from_node_mismatch",
-                            "expected_node": _edge.from_node,
-                            "observed_node": detection.node_id,
-                            "matched_nodes": list(detection.matched_nodes),
-                            "target_anchor_scores": _anchor_scores_summary(from_eval),
-                        }
-                    )
-                    return (
-                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                        f"Irreversible edge {_edge.edge_id!r} click blocked: match frame "
-                        f"does not uniquely match from_node {_edge.from_node!r} "
-                        f"(matched_nodes={list(detection.matched_nodes)})",
-                    )
-
-                if _is_stop_triggered(
-                    stop_event, expected_stop_gen, stop_generation_getter
-                ):
-                    guarded_capture.record_abort(
-                        "CANCELLED",
-                        f"Map run cancelled during irreversible click validation on {_edge.edge_id!r}",
-                        frame=match_frame,
-                    )
-                    return (
-                        "CANCELLED",
-                        f"Map run cancelled during irreversible click validation on {_edge.edge_id!r}",
-                    )
-                if deadline - clock() <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S:
-                    return (
-                        "SEQUENCE_TIMEOUT",
-                        f"Map run exceeded time budget ({effective_max_duration:.2f}s) "
-                        f"after irreversible click validation on {_edge.edge_id!r}",
-                    )
-                post_val_age = clock() - match_frame.captured_monotonic
-                if post_val_age > valid_max_frame_age:
-                    msg = (
-                        f"Irreversible match frame age {post_val_age:.3f}s exceeded "
-                        f"limit {valid_max_frame_age:.3f}s during validation"
-                    )
-                    guarded_capture.record_abort(
-                        MapErrorCode.STALE_MATCH_FRAME.value,
-                        msg,
-                        frame=match_frame,
-                        diagnostics={
-                            "frame_age_s": round(post_val_age, 4),
-                            "max_frame_age_s": valid_max_frame_age,
-                        },
-                    )
-                    return (MapErrorCode.STALE_MATCH_FRAME.value, msg)
-
-                guarded_transport.set_pending_match_frame(match_frame)
-                return None
-
-            def _validate_irreversible_probe_dispatch(
-                cmd_name: str,
-                cmd_params: dict[str, Any] | None,
-                probe_frame: CapturedFrame,
-                *,
-                _edge: EdgeSpec = edge,
-                _step: ValidatedStep = click_step,
-                _diag_out: dict[str, Any] = irrev_click_diag,
-            ) -> tuple[str, str] | None:
-                if cmd_name != "click":
-                    return None
-                expected_btn = _step.params["button"]
-                expected_clicks = _step.params["clicks"]
-                if (
-                    not isinstance(cmd_params, Mapping)
-                    or cmd_params.get("btn") != expected_btn
-                    or cmd_params.get("clicks") != expected_clicks
-                    or expected_clicks != 1
-                ):
-                    _diag_out.clear()
-                    _diag_out.update(
-                        {
-                            "reason": "probe_dispatch_click_params_mismatch",
-                            "expected_button": expected_btn,
-                            "expected_clicks": expected_clicks,
-                            "actual_params": dict(cmd_params)
-                            if isinstance(cmd_params, Mapping)
-                            else None,
-                        }
-                    )
-                    return (
-                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                        f"Irreversible edge {_edge.edge_id!r} click blocked: "
-                        "dispatch click params do not match gated step",
-                    )
-
-                probe_bgr = frame_to_bgr_array(probe_frame.frame)
-                probe_res = (int(probe_bgr.shape[1]), int(probe_bgr.shape[0]))
-                if probe_res != expected_resolution:
-                    msg = (
-                        f"Frame resolution changed to {probe_res[0]}x{probe_res[1]} "
-                        f"during final irreversible probe on {_edge.edge_id!r}"
-                    )
-                    guarded_capture.record_abort(
-                        MapErrorCode.RESOLUTION_CHANGED.value,
-                        msg,
-                        frame=probe_frame,
-                        diagnostics={
-                            "expected_resolution": list(expected_resolution),
-                            "actual_resolution": list(probe_res),
-                        },
-                    )
-                    return (MapErrorCode.RESOLUTION_CHANGED.value, msg)
-
-                detection = detect_current_node(probe_bgr, snapshot)
-                from_eval = detection.evaluations[_edge.from_node]
-                if (
-                    not from_eval.matched
-                    or detection.status != "matched"
-                    or detection.node_id != _edge.from_node
-                ):
-                    _diag_out.clear()
-                    _diag_out.update(
-                        {
-                            "reason": "probe_frame_from_node_mismatch",
-                            "expected_node": _edge.from_node,
-                            "observed_node": detection.node_id,
-                            "matched_nodes": list(detection.matched_nodes),
-                            "target_anchor_scores": _anchor_scores_summary(from_eval),
-                        }
-                    )
-                    return (
-                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                        f"Irreversible edge {_edge.edge_id!r} click blocked: final probe "
-                        f"frame does not uniquely match from_node {_edge.from_node!r} "
-                        f"(matched_nodes={list(detection.matched_nodes)})",
-                    )
-
-                assert _step.loaded_template is not None
-                probe_match = match_template(
-                    probe_bgr,
-                    _step.loaded_template.image_bgr,
-                    search_region=_step.params["search_region"],
-                    threshold=_step.params["threshold"],
-                    ambiguity_margin=_step.params["ambiguity_margin"],
-                )
-                if probe_match.status != "found" or probe_match.center_pixel is None:
-                    _diag_out.clear()
-                    _diag_out.update(
-                        {
-                            "reason": "probe_frame_target_anchor_not_found",
-                            "expected_node": _edge.from_node,
-                            "anchor_id": _step.params["template_id"],
-                            "match_status": probe_match.status,
-                            "score": round(probe_match.score, 5),
-                            "second_best_score": (
-                                round(probe_match.second_best_score, 5)
-                                if probe_match.second_best_score is not None
-                                else None
-                            ),
-                        }
-                    )
-                    return (
-                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                        f"Irreversible edge {_edge.edge_id!r} click blocked: final probe "
-                        f"target anchor {_step.params['template_id']!r} status="
-                        f"{probe_match.status!r}",
-                    )
-
-                probe_px = probe_match.center_pixel[0] + _step.params["offset_px_x"]
-                probe_py = probe_match.center_pixel[1] + _step.params["offset_px_y"]
-                if (
-                    probe_px < 0
-                    or probe_px >= probe_match.frame_width
-                    or probe_py < 0
-                    or probe_py >= probe_match.frame_height
-                ):
-                    _diag_out.clear()
-                    _diag_out.update(
-                        {
-                            "reason": "probe_frame_target_out_of_bounds",
-                            "probe_pixel": [probe_px, probe_py],
-                        }
-                    )
-                    return (
-                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                        f"Irreversible edge {_edge.edge_id!r} click blocked: final probe "
-                        f"target pixel ({probe_px}, {probe_py}) out of bounds",
-                    )
-
-                probe_tx, probe_ty = pixel_to_norm(
-                    probe_px,
-                    probe_py,
-                    probe_match.frame_width,
-                    probe_match.frame_height,
-                )
-                probe_hx, probe_hy = norm_to_hid(probe_tx, probe_ty)
-                if cmd_params.get("x") != probe_hx or cmd_params.get("y") != probe_hy:
-                    _diag_out.clear()
-                    _diag_out.update(
-                        {
-                            "reason": "probe_frame_click_coords_mismatch",
-                            "expected_node": _edge.from_node,
-                            "anchor_id": _step.params["template_id"],
-                            "planned_hid": [cmd_params.get("x"), cmd_params.get("y")],
-                            "probe_hid": [probe_hx, probe_hy],
-                            "probe_pixel": [probe_px, probe_py],
-                        }
-                    )
-                    return (
-                        MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
-                        f"Irreversible edge {_edge.edge_id!r} click blocked: final probe "
-                        f"target HID ({probe_hx}, {probe_hy}) differs from planned "
-                        f"({cmd_params.get('x')}, {cmd_params.get('y')})",
-                    )
-                return None
-
-            pre_click_validator = _validate_irreversible_click
-            pre_dispatch_validator = _validate_irreversible_probe_dispatch
-
+        # PR2 静态门禁已阻断全部不可逆边，此处仅执行可逆边（irreversible execution deferred to follow-up PR）
         cmds_before_edge = guarded_transport.business_commands_sent
         guarded_transport.clear_edge_state()
         guarded_transport.observe_pre_dispatch_seq(
             (pre_edge_frame.session_gen, pre_edge_frame.grab_seq)
         )
-        if irrev_frame_for_hw is not None:
-            guarded_transport.observe_pre_dispatch_seq(
-                (irrev_frame_for_hw.session_gen, irrev_frame_for_hw.grab_seq)
-            )
-        if pre_dispatch_validator is not None:
-            guarded_transport.set_pre_dispatch_validator(pre_dispatch_validator)
 
         edge_outcome: SequenceOutcome = execute_sequence(
             list(compiled_edge.steps),
@@ -6107,7 +5328,6 @@ def execute_map_run(
             clock=clock,
             sleep_fn=sleep_fn,
             started_monotonic=t_queued,
-            pre_click_validator=pre_click_validator,
         )
 
         cmds_in_edge = guarded_transport.business_commands_sent - cmds_before_edge
@@ -6122,8 +5342,6 @@ def execute_map_run(
                 compiled_edge.steps[: edge_outcome.completed_steps]
             )[1]
             cmds_in_failed_step = max(0, cmds_in_edge - completed_hid_in_edge)
-            # P2-2：以 _GuardedHidTransport 按 write_started 统计的实际写出数为准，
-            # 不再盲目继承 Phase 1 对写前 SERIAL_TIMEOUT 的保守 may_have_taken_effect 升级
             failed_step_may_effect = cmds_in_failed_step > 0
 
             fail_status: Literal[
@@ -6182,29 +5400,7 @@ def execute_map_run(
                         "error_code": edge_outcome.error_code,
                         "message": edge_outcome.message or "",
                     }
-                if fail_code == MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value:
-                    fail_status = "blocked"
-                    fail_phase = "gate"
-                    fail_blocked = [edge.edge_id]
-                    fail_safe_prefix = planned_edges[:edge_idx]
-                    fail_diag.update(irrev_click_diag)
-                else:
-                    fail_status = _status_for_abort_code(fail_code)
-            elif edge_outcome.error_code == MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value:
-                fail_code = MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value
-                fail_status = "blocked"
-                fail_phase = "gate"
-                fail_msg = edge_outcome.message or f"Irreversible edge {edge.edge_id!r} blocked"
-                fail_blocked = [edge.edge_id]
-                fail_safe_prefix = planned_edges[:edge_idx]
-                fail_diag.update(irrev_click_diag)
-                if sticky is not None:
-                    s_code, s_msg, s_diag, _s_frame = sticky
-                    fail_diag["secondary_abort"] = {
-                        "error_code": s_code,
-                        "message": s_msg,
-                        "diagnostics": s_diag,
-                    }
+                fail_status = _status_for_abort_code(fail_code)
             elif edge_outcome.error_code == MapErrorCode.RESOLUTION_MISMATCH.value:
                 # 入口检查已通过，之后出现尺寸不一致统一上报 RESOLUTION_CHANGED
                 fail_code = MapErrorCode.RESOLUTION_CHANGED.value

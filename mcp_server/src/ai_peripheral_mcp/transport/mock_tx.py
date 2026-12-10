@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import json
 import threading
 import time
@@ -79,8 +78,6 @@ def _is_valid_hid_coord(value: Any) -> bool:
 
 class MockTransport(HidTransport):
     """Mock 串口驱动，供无硬件开发、故障注入与端到端闭环验证使用。"""
-
-    supports_pre_write_check: bool = True
 
     def __init__(
         self,
@@ -243,9 +240,6 @@ class MockTransport(HidTransport):
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
-        pre_write_check: Callable[[], None] | None = None,
-        deadline_monotonic: float | None = None,
-        final_write_guard: Callable[[], None] | None = None,
     ) -> TransportResponse:
         """编码校验单条 JSONL 指令、记录已发帧、联动 MockCapture 并返回标准回执。"""
         validate_command_envelope(cmd, params, timeout_s)
@@ -255,7 +249,6 @@ class MockTransport(HidTransport):
                 raise TransportError(
                     ErrorCode.SERIAL_DISCONNECTED,
                     "MockTransport is not connected; call connect() first",
-                    write_started=False,
                 )
 
             req_id = self._next_id
@@ -266,42 +259,6 @@ class MockTransport(HidTransport):
             # 强制走协议层 encode_jsonl，确保以 '\n' 结尾且线长 <= 512B
             raw_frame = encode_jsonl(payload)
             recorded_frame: dict[str, Any] = json.loads(raw_frame.decode("utf-8"))
-
-            if pre_write_check is not None:
-                try:
-                    pre_write_check()
-                except TransportError as check_exc:
-                    raise TransportError(
-                        check_exc.code,
-                        check_exc.message,
-                        may_have_taken_effect=False,
-                        release_all_attempted=check_exc.release_all_attempted,
-                        release_all_succeeded=check_exc.release_all_succeeded,
-                        write_started=False,
-                    ) from check_exc
-
-            if deadline_monotonic is not None:
-                remaining = deadline_monotonic - time.monotonic() - 0.05 - 1e-9
-                if remaining <= 0.0:
-                    raise TransportError(
-                        ErrorCode.SERIAL_TIMEOUT,
-                        f"[SEQUENCE_TIMEOUT] Deadline exceeded before sending {cmd!r}",
-                        may_have_taken_effect=False,
-                        write_started=False,
-                    )
-
-            if final_write_guard is not None:
-                try:
-                    final_write_guard()
-                except TransportError as guard_exc:
-                    raise TransportError(
-                        guard_exc.code,
-                        guard_exc.message,
-                        may_have_taken_effect=False,
-                        release_all_attempted=guard_exc.release_all_attempted,
-                        release_all_succeeded=guard_exc.release_all_succeeded,
-                        write_started=False,
-                    ) from guard_exc
 
             self._next_id += 1
             self.raw_frames.append(raw_frame)
