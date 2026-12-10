@@ -524,6 +524,10 @@ def run_wait_for_condition(
         else local_deadline
     )
 
+    strict_map_mode = (
+        max_frame_age_s is not None or strict_monotonic or stop_check is not None
+    )
+
     def _is_cancelled() -> bool:
         return (stop_event is not None and stop_event.is_set()) or (
             stop_check is not None and stop_check()
@@ -628,7 +632,7 @@ def run_wait_for_condition(
                 last_frame=last_frame,
             )
 
-        if _is_cancelled():
+        if strict_map_mode and _is_cancelled():
             return _cancelled_wait("Wait cancelled after capture", frame=current)
 
         if max_frame_age_s is not None:
@@ -677,7 +681,7 @@ def run_wait_for_condition(
                             pixel_diff_threshold=spec.pixel_diff_threshold,
                         )
                         if last_diff.changed_ratio >= spec.min_changed_ratio:
-                            if _is_cancelled():
+                            if strict_map_mode and _is_cancelled():
                                 return _cancelled_wait(
                                     "Wait cancelled after evaluation", frame=current
                                 )
@@ -736,7 +740,7 @@ def run_wait_for_condition(
                                 stable_count >= spec.stable_frames
                                 and stable_elapsed_ms >= spec.stable_ms
                             ):
-                                if _is_cancelled():
+                                if strict_map_mode and _is_cancelled():
                                     return _cancelled_wait(
                                         "Wait cancelled after evaluation", frame=current
                                     )
@@ -771,7 +775,7 @@ def run_wait_for_condition(
                         spec.mode == "template_present"
                         and last_match.status == "found"
                     ):
-                        if _is_cancelled():
+                        if strict_map_mode and _is_cancelled():
                             return _cancelled_wait(
                                 "Wait cancelled after evaluation", frame=current
                             )
@@ -793,7 +797,7 @@ def run_wait_for_condition(
                         spec.mode == "template_absent"
                         and last_match.status == "not_found"
                     ):
-                        if _is_cancelled():
+                        if strict_map_mode and _is_cancelled():
                             return _cancelled_wait(
                                 "Wait cancelled after evaluation", frame=current
                             )
@@ -839,17 +843,19 @@ def run_wait_for_condition(
                     last_frame=current,
                 )
 
-        if _is_cancelled():
+        if strict_map_mode and _is_cancelled():
             return _cancelled_wait("Wait cancelled after evaluation")
 
         remaining_s = effective_deadline - clock()
         if remaining_s <= 0.0:
             break
         sleep_dt = min(spec.poll_ms / 1000.0, remaining_s)
-        if _sleep_interruptibly(sleep_dt, stop_event, sleep_fn) or _is_cancelled():
+        if _sleep_interruptibly(sleep_dt, stop_event, sleep_fn) or (
+            strict_map_mode and _is_cancelled()
+        ):
             return _cancelled_wait("Wait cancelled during polling")
 
-    if _is_cancelled():
+    if strict_map_mode and _is_cancelled():
         return _cancelled_wait("Wait cancelled at deadline")
 
     if max_frame_age_s is not None and saw_stale_frame:
@@ -1238,6 +1244,11 @@ def execute_sequence(
     stop_check: Callable[[], bool] | None = None,
 ) -> SequenceOutcome:
     """在单调截止时间与防重发语义下顺序执行预校验步骤。"""
+    strict_map_mode = (
+        verify_max_frame_age_s is not None
+        or frame_floor_getter is not None
+        or stop_check is not None
+    )
     t0 = started_monotonic if started_monotonic is not None else clock()
     deadline = t0 + max_duration_s
     run_id = uuid.uuid4().hex[:12]
@@ -1508,9 +1519,10 @@ def execute_sequence(
                         if not ok_c:
                             assert gate_c is not None
                             if sent_chunks > 0:
-                                rel_att, rel_ok = _do_release_if_needed(None)
-                                gate_c.release_all_attempted = rel_att
-                                gate_c.release_all_succeeded = rel_ok
+                                if strict_map_mode:
+                                    rel_att, rel_ok = _do_release_if_needed(None)
+                                    gate_c.release_all_attempted = rel_att
+                                    gate_c.release_all_succeeded = rel_ok
                                 gate_c.may_have_taken_effect = True
                                 gate_c.message = (
                                     f"{gate_c.message} (sent {sent_chunks}/{len(chunks)} chunks)"

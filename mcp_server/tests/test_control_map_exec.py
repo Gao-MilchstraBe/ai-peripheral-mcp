@@ -281,6 +281,8 @@ def _sleep_and_tick(
 class ScriptedTransport(HidTransport):
     """记录所有业务指令与清理指令，并在派发时触发界面转换或注入故障的测试传输桩。"""
 
+    supports_pre_write_check: bool = True
+
     def __init__(
         self,
         *,
@@ -326,6 +328,7 @@ class ScriptedTransport(HidTransport):
         *,
         timeout_s: float | None = None,
         pre_write_check: Callable[[], None] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> TransportResponse:
         if pre_write_check is not None:
             pre_write_check()
@@ -3811,15 +3814,43 @@ def test_p1_2_step_verify_rejects_pre_action_old_frame_and_accepts_post_frame(
     assert out_m.business_commands_sent == 1
     assert [c for c, _ in tx_m.business_commands] == ["click"]  # hotkey 绝未派发
 
-    # Case 3：pre=10、post=11（含 modal_header），verify 读到 11 -> 正常通过并派发 hotkey 完成整条边
+    # Case 3（P1-1）：pre=10、post=11（回执后基线），verify 始终只读到 11 -> 必须拒绝（0 hotkey）
+    clock_eq = FakeClock(22150.0)
+    cap_eq = ProgrammableCapture(f_form, clock=clock_eq, grab_seq=10)
+
+    def _post_11_stuck(cmd: str, _p: dict[str, Any] | None, _idx: int) -> None:
+        if cmd == "click":
+            cap_eq.set_scene(f_confirm, grab_seq=11)
+
+    tx_eq = ScriptedTransport(on_send=_post_11_stuck)
+    out_eq = execute_map_run(
+        snapshot,
+        ["click_verify_then_enter"],
+        capture=cap_eq,
+        transport=tx_eq,
+        clock=clock_eq,
+        sleep_fn=clock_eq.sleep,  # 帧序号保持在 11 不推进
+    )
+    assert out_eq.ok is False
+    assert out_eq.error_code == "WAIT_TIMEOUT"
+    assert out_eq.business_commands_sent == 1
+    assert [c for c, _ in tx_eq.business_commands] == ["click"]  # hotkey 绝未派发
+
+    # Case 4（P1-1）：pre=10、post=11，verify 收到严格新于 11 的帧 12 -> 正常通过并派发 hotkey 完成整条边
     clock_ok = FakeClock(22200.0)
     cap_ok = ProgrammableCapture(f_form, clock=clock_ok, grab_seq=10)
 
     def _on_send_ok(cmd: str, _p: dict[str, Any] | None, _idx: int) -> None:
         if cmd == "click":
-            cap_ok.set_scene(f_confirm, grab_seq=11)
+            t_ack = clock_ok()
+            cap_ok.set_scripted(
+                [
+                    CapturedFrame(f_confirm, 1, 11, t_ack),  # post-command baseline (11)
+                    CapturedFrame(f_confirm, 1, 12, t_ack),  # verify 收到 12 > 11 -> 通过
+                ]
+            )
         elif cmd == "hotkey":
-            cap_ok.set_scene(f_confirm, grab_seq=12)
+            cap_ok.set_scene(f_confirm, grab_seq=13)
 
     tx_ok = ScriptedTransport(on_send=_on_send_ok)
     out_ok = execute_map_run(
@@ -3871,14 +3902,23 @@ def test_p1_3_verify_50ms_immediate_match_succeeds_and_stop_during_match_cancels
     f_form = _render_scene(patches, ["form_header", "btn_open_confirm"])
     f_confirm = _render_scene(patches, ["modal_header", "btn_submit"])
 
-    # Case 1：timeout_ms=50、settle=0、首帧即时命中 -> 必须成功并派发后续 hotkey
+    # Case 1：timeout_ms=50、settle=0、首帧（seq=3 > post_baseline=2）即时命中 -> 必须成功并派发后续 hotkey
     clock1 = FakeClock(23000.0)
     cap1 = ProgrammableCapture(f_form, clock=clock1, grab_seq=1)
-    tx1 = ScriptedTransport(
-        on_send=lambda cmd, _p, _i: cap1.set_scene(f_confirm)
-        if cmd in {"click", "hotkey"}
-        else None
-    )
+
+    def _on_send_50ms_ok(cmd: str, _p: dict[str, Any] | None, _idx: int) -> None:
+        if cmd == "click":
+            t_ack = clock1()
+            cap1.set_scripted(
+                [
+                    CapturedFrame(f_confirm, 1, 2, t_ack),  # post-command baseline
+                    CapturedFrame(f_confirm, 1, 3, t_ack),  # verify 首帧 > 2 即时命中
+                ]
+            )
+        elif cmd == "hotkey":
+            cap1.set_scene(f_confirm, grab_seq=4)
+
+    tx1 = ScriptedTransport(on_send=_on_send_50ms_ok)
     out1 = execute_map_run(
         snapshot,
         ["click_fast_verify_50ms"],
@@ -3906,9 +3946,18 @@ def test_p1_3_verify_50ms_immediate_match_succeeds_and_stop_during_match_cancels
         return res
 
     monkeypatch.setattr(seq_mod, "match_template", _match_sets_stop)
-    tx2 = ScriptedTransport(
-        on_send=lambda cmd, _p, _i: cap2.set_scene(f_confirm) if cmd == "click" else None
-    )
+
+    def _on_send_ev2(cmd: str, _p: dict[str, Any] | None, _idx: int) -> None:
+        if cmd == "click":
+            t_ack = clock2()
+            cap2.set_scripted(
+                [
+                    CapturedFrame(f_confirm, 1, 2, t_ack),
+                    CapturedFrame(f_confirm, 1, 3, t_ack),
+                ]
+            )
+
+    tx2 = ScriptedTransport(on_send=_on_send_ev2)
     out2 = execute_map_run(
         snapshot,
         ["click_fast_verify_50ms"],
@@ -3937,9 +3986,18 @@ def test_p1_3_verify_50ms_immediate_match_succeeds_and_stop_during_match_cancels
         return res
 
     monkeypatch.setattr(seq_mod, "match_template", _match_bumps_gen)
-    tx3 = ScriptedTransport(
-        on_send=lambda cmd, _p, _i: cap3.set_scene(f_confirm) if cmd == "click" else None
-    )
+
+    def _on_send_gen3(cmd: str, _p: dict[str, Any] | None, _idx: int) -> None:
+        if cmd == "click":
+            t_ack = clock3()
+            cap3.set_scripted(
+                [
+                    CapturedFrame(f_confirm, 1, 2, t_ack),
+                    CapturedFrame(f_confirm, 1, 3, t_ack),
+                ]
+            )
+
+    tx3 = ScriptedTransport(on_send=_on_send_gen3)
     out3 = execute_map_run(
         snapshot,
         ["click_fast_verify_50ms"],
@@ -4200,3 +4258,476 @@ def test_p2_2_pre_write_timeout_may_have_taken_effect_accuracy(
     assert out2.may_have_taken_effect is True
     assert out2.failed_step_may_have_taken_effect is False
     assert ser2.written_cmds == ["ping", "click", "release_all"]
+
+
+# ---------------------------------------------------------------------------
+# 14. 第四轮复审回归：跨边共享高水位 P0-1 / P1-2 / P1-3 / P1-4 / P2-1 / P2-2
+# ---------------------------------------------------------------------------
+
+
+def test_r4_p0_1_cross_edge_high_water_blocks_stale_second_edge_irreversible_click(
+    tmp_path: Path,
+) -> None:
+    """第四轮 P0-1 回归：首边 wait 用 seq=26 确认对话，次边读到旧帧 seq=24 -> 次边 0 HID、STALE_MATCH_FRAME。"""
+    snapshot, patches = _build_workflow_snapshot(tmp_path)
+    f_form = _render_scene(patches, ["form_header", "btn_open_confirm"])
+    f_confirm_old = _render_scene(patches, ["modal_header", "btn_submit"])
+    # 按钮已移动后的新确认对话框（seq=26）
+    left, top, _right, _bottom = region_to_pixel_box(
+        _ANCHOR_REGIONS["btn_submit"], FRAME_W, FRAME_H
+    )
+    f_confirm_moved = _render_scene(
+        patches,
+        ["modal_header"],
+        extra_placements=[("btn_submit", left + 16, top + 12)],
+    )
+
+    clock = FakeClock(30000.0)
+    cap = ProgrammableCapture(f_form, clock=clock, grab_seq=10)
+
+    def _on_edge0_click(cmd: str, _p: dict[str, Any] | None, _idx: int) -> None:
+        if cmd == "click":
+            t_ack = clock()
+            # 回执后基线 seq=11，随后边 0 wait_for_node_state 读到 seq=26（新对话框）通过，
+            # 紧接着边 1 入口/匹配/probe 连续返回旧对话框 seq=24（旧坐标！）
+            cap.set_scripted(
+                [
+                    CapturedFrame(f_form, 1, 11, t_ack),
+                    CapturedFrame(f_confirm_moved, 1, 26, t_ack + 0.01),
+                    CapturedFrame(f_confirm_old, 1, 24, t_ack + 0.02),
+                    CapturedFrame(f_confirm_old, 1, 24, t_ack + 0.02),
+                    CapturedFrame(f_confirm_old, 1, 24, t_ack + 0.02),
+                ]
+            )
+
+    tx = ScriptedTransport(on_send=_on_edge0_click)
+    out = execute_map_run(
+        snapshot,
+        ["open_confirm_only", "submit_order"],
+        allow_irreversible=True,
+        confirm_irreversible_edges=["submit_order"],
+        confirm_map_revision=snapshot.revision,
+        capture=cap,
+        transport=tx,
+        clock=clock,
+        sleep_fn=clock.sleep,
+    )
+    assert out.ok is False
+    assert out.error_code == MapErrorCode.STALE_MATCH_FRAME.value
+    assert out.diagnostics["reason"] == "frame_seq_regressed"
+    assert out.diagnostics["max_seen_seq"] == [1, 26]
+    assert out.diagnostics["observed_seq"] == [1, 24]
+    assert out.completed_edges == 1
+    assert out.failed_edge_index == 1
+    assert out.business_commands_sent == 1
+    assert out.may_have_taken_effect is True
+    assert len(tx.business_commands) == 1  # 仅首边 click 写出，不可逆次边 0 HID
+
+
+def test_r4_p1_2_serial_pre_write_check_time_deducted_from_serial_timeout(
+    tmp_path: Path,
+) -> None:
+    """第四轮 P1-2 回归：pre_write_check 消耗 180ms 后串口 timeout/write_timeout 压至 <=20ms；超预算则 0 字节写出。"""
+    from ai_peripheral_mcp.transport.serial_tx import SerialTransport
+
+    snapshot, patches = _build_workflow_snapshot(tmp_path)
+    f_form = _render_scene(patches, ["form_header", "btn_open_confirm"])
+    f_confirm = _render_scene(patches, ["modal_header", "btn_submit"])
+
+    class _TimeoutRecordingSerial:
+        def __init__(self, on_write: Callable[[str], None] | None = None) -> None:
+            self.is_open = True
+            self.timeout: float | None = 1.0
+            self.write_timeout: float | None = 1.0
+            self.written_cmds: list[str] = []
+            self.timeouts_at_write: list[tuple[str, float | None, float | None]] = []
+            self._next_resp = b""
+            self._on_write = on_write
+
+        def reset_input_buffer(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> int:
+            obj = json.loads(data.decode("utf-8"))
+            cmd = obj["cmd"]
+            req_id = obj["id"]
+            self.written_cmds.append(cmd)
+            self.timeouts_at_write.append((cmd, self.timeout, self.write_timeout))
+            if self._on_write is not None:
+                self._on_write(cmd)
+            if cmd == "ping":
+                self._next_resp = (
+                    json.dumps(
+                        {
+                            "id": req_id,
+                            "ok": True,
+                            "usb_mounted": True,
+                            "uptime_ms": 100,
+                            "fw": "0.1.0",
+                        }
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+            else:
+                self._next_resp = (
+                    json.dumps({"id": req_id, "ok": True}).encode("utf-8") + b"\n"
+                )
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+        def readline(self, _limit: int = -1) -> bytes:
+            out = self._next_resp
+            self._next_resp = b""
+            return out
+
+        def close(self) -> None:
+            self.is_open = False
+
+    # Case 1：总预算 250ms（cleanup reserve=50ms），pre_write_check 内部抓帧（call 5）耗时 180ms ->
+    # write() 时串口配置的 timeout/write_timeout 必须 <= 20ms，而非旧的 200ms
+    clock1 = FakeClock(31000.0)
+    cap1 = ProgrammableCapture(f_form, clock=clock1)
+
+    def _slow_pre_write_probe(call_n: int) -> None:
+        # call 1: f0, call 2: locked_res, call 3: match_frame, call 4: entry probe, call 5: pre_write_check probe
+        if call_n == 5:
+            clock1.advance(0.18)
+            cap1.advance()
+
+    cap1.on_get_meta = _slow_pre_write_probe
+    ser1 = _TimeoutRecordingSerial(
+        on_write=lambda cmd: cap1.set_scene(f_confirm) if cmd == "click" else None
+    )
+    tx1 = SerialTransport(
+        "/dev/ttyFAKE", serial_io=ser1, default_timeout_s=2.0, clock=clock1
+    )
+    execute_map_run(
+        snapshot,
+        ["open_confirm_only"],
+        max_duration_s=0.25,
+        command_timeout_s=2.0,
+        capture=cap1,
+        transport=tx1,
+        clock=clock1,
+        sleep_fn=_sleep_and_tick(clock1, cap1),
+        started_monotonic=31000.0,
+    )
+    click_cfgs = [item for item in ser1.timeouts_at_write if item[0] == "click"]
+    assert len(click_cfgs) == 1
+    _cmd, read_to, write_to = click_cfgs[0]
+    assert read_to is not None and 0.0 < read_to <= 0.02 + 1e-6
+    assert write_to is not None and 0.0 < write_to <= 0.02 + 1e-6
+
+    # Case 2：pre_write_check 耗时 210ms 耗尽总预算（250ms - 50ms = 200ms）-> 0 字节写出，SEQUENCE_TIMEOUT
+    clock2 = FakeClock(31100.0)
+    cap2 = ProgrammableCapture(f_form, clock=clock2)
+
+    def _exhaust_in_pre_write_probe(call_n: int) -> None:
+        if call_n == 5:
+            clock2.advance(0.21)
+            cap2.advance()
+
+    cap2.on_get_meta = _exhaust_in_pre_write_probe
+    ser2 = _TimeoutRecordingSerial()
+    tx2 = SerialTransport(
+        "/dev/ttyFAKE", serial_io=ser2, default_timeout_s=2.0, clock=clock2
+    )
+    out2 = execute_map_run(
+        snapshot,
+        ["open_confirm_only"],
+        max_duration_s=0.25,
+        command_timeout_s=2.0,
+        capture=cap2,
+        transport=tx2,
+        clock=clock2,
+        sleep_fn=_sleep_and_tick(clock2, cap2),
+        started_monotonic=31100.0,
+    )
+    assert out2.ok is False
+    assert out2.status == "timeout"
+    assert out2.error_code == "SEQUENCE_TIMEOUT"
+    assert out2.business_commands_sent == 0
+    assert out2.may_have_taken_effect is False
+    assert "click" not in ser2.written_cmds
+
+
+def test_r4_p1_3_legacy_transport_without_pre_write_check_blocked_on_irreversible_edge(
+    tmp_path: Path,
+) -> None:
+    """第四轮 P1-3 回归：旧签名且未声明 supports_pre_write_check 的传输对不可逆边 0 HID 阻断；可逆边仍可执行。"""
+    snapshot, patches = _build_workflow_snapshot(tmp_path)
+    f_form = _render_scene(patches, ["form_header", "btn_open_confirm"])
+    f_confirm = _render_scene(patches, ["modal_header", "btn_submit"])
+
+    class _LegacySignatureTransport(HidTransport):
+        def __init__(self, on_click: Callable[[], None] | None = None) -> None:
+            self.sent: list[str] = []
+            self._on_click = on_click
+
+        def connect(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def status(self) -> TransportStatus:
+            return TransportStatus(
+                connected=True, backend="legacy", usb_mounted=True, fw_version="0.1.0"
+            )
+
+        def send_command(  # type: ignore[override]
+            self,
+            cmd: str,
+            params: dict[str, Any] | None = None,
+            *,
+            timeout_s: float | None = None,
+        ) -> TransportResponse:
+            self.sent.append(cmd)
+            if cmd == "click" and self._on_click is not None:
+                self._on_click()
+            return TransportResponse(id=len(self.sent), ok=True)
+
+        def release_all_best_effort(self) -> TransportResponse | None:
+            self.sent.append("release_all")
+            return TransportResponse(id=len(self.sent), ok=True)
+
+    # 1. 不可逆边（即使授权齐全）-> 静态门禁阻断，0 HID
+    clock1 = FakeClock(32000.0)
+    cap1 = ProgrammableCapture(f_confirm, clock=clock1)
+    tx_irrev = _LegacySignatureTransport()
+    assert tx_irrev.supports_pre_write_check is False
+    out_irrev = execute_map_run(
+        snapshot,
+        ["submit_order"],
+        allow_irreversible=True,
+        confirm_irreversible_edges=["submit_order"],
+        confirm_map_revision=snapshot.revision,
+        capture=cap1,
+        transport=tx_irrev,
+        clock=clock1,
+        sleep_fn=_sleep_and_tick(clock1, cap1),
+    )
+    assert out_irrev.ok is False
+    assert out_irrev.status == "blocked"
+    assert out_irrev.error_code == MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value
+    assert out_irrev.failure_phase == "gate"
+    assert out_irrev.diagnostics["reason"] == "transport_missing_pre_write_check"
+    assert out_irrev.business_commands_sent == 0
+    assert out_irrev.may_have_taken_effect is False
+    assert tx_irrev.sent == []
+
+    # 2. 可逆边在旧签名传输上仍可通过调用前检查回退执行成功
+    clock2 = FakeClock(32100.0)
+    cap2 = ProgrammableCapture(f_form, clock=clock2)
+    tx_rev = _LegacySignatureTransport(on_click=lambda: cap2.set_scene(f_confirm))
+    out_rev = execute_map_run(
+        snapshot,
+        ["open_confirm_only"],
+        capture=cap2,
+        transport=tx_rev,
+        clock=clock2,
+        sleep_fn=_sleep_and_tick(clock2, cap2),
+    )
+    assert out_rev.ok is True
+    assert out_rev.completed_edges == 1
+    assert out_rev.business_commands_sent == 1
+    assert tx_rev.sent == ["click"]
+
+
+def test_r4_p1_4_post_ack_capture_error_priority_stop_and_deadline_over_capture(
+    tmp_path: Path,
+) -> None:
+    """第四轮 P1-4 回归：回执后基线抓帧失败并发急停/超时 -> 分别报 CANCELLED / SEQUENCE_TIMEOUT 并附 secondary_abort。"""
+    snapshot, patches = _build_workflow_snapshot(tmp_path)
+    f_form = _render_scene(patches, ["form_header", "btn_open_confirm"])
+
+    # Case 1：成功回执后抓基线抛错 + 急停同时触发 -> 主错误 CANCELLED，diagnostics.secondary_abort 含 CAPTURE_ERROR
+    clock1 = FakeClock(33000.0)
+    cap1 = ProgrammableCapture(f_form, clock=clock1)
+    ev1 = threading.Event()
+    clicked1 = [False]
+
+    def _on_click1(cmd: str, _p: dict[str, Any] | None, _idx: int) -> None:
+        if cmd == "click":
+            clicked1[0] = True
+
+    def _fail_and_stop_on_post_ack(_call_n: int) -> None:
+        if clicked1[0]:
+            ev1.set()
+            cap1.set_error("uvc disconnect during post-ack baseline")
+
+    cap1.on_get_meta = _fail_and_stop_on_post_ack
+    tx1 = ScriptedTransport(on_send=_on_click1)
+    out1 = execute_map_run(
+        snapshot,
+        ["open_confirm_only", "back_to_form"],
+        capture=cap1,
+        transport=tx1,
+        stop_event=ev1,
+        clock=clock1,
+        sleep_fn=_sleep_and_tick(clock1, cap1),
+    )
+    assert out1.ok is False
+    assert out1.status == "cancelled"
+    assert out1.error_code == "CANCELLED"
+    assert out1.diagnostics["secondary_abort"]["error_code"] == "CAPTURE_ERROR"
+    assert out1.business_commands_sent == 1
+    assert [c for c, _ in tx1.business_commands] == ["click"]
+
+    # Case 2：成功回执后抓基线抛错 + 同时耗尽总预算 -> 主错误 SEQUENCE_TIMEOUT，diagnostics.secondary_abort 含 CAPTURE_ERROR
+    clock2 = FakeClock(33100.0)
+    cap2 = ProgrammableCapture(f_form, clock=clock2)
+    clicked2 = [False]
+
+    def _on_click2(cmd: str, _p: dict[str, Any] | None, _idx: int) -> None:
+        if cmd == "click":
+            clicked2[0] = True
+
+    def _fail_and_expire_on_post_ack(_call_n: int) -> None:
+        if clicked2[0]:
+            clock2.advance(0.50)  # 超出 0.30s 总预算
+            cap2.set_error("uvc timeout during post-ack baseline")
+
+    cap2.on_get_meta = _fail_and_expire_on_post_ack
+    tx2 = ScriptedTransport(on_send=_on_click2)
+    out2 = execute_map_run(
+        snapshot,
+        ["open_confirm_only", "back_to_form"],
+        max_duration_s=0.30,
+        capture=cap2,
+        transport=tx2,
+        clock=clock2,
+        sleep_fn=_sleep_and_tick(clock2, cap2),
+        started_monotonic=33100.0,
+    )
+    assert out2.ok is False
+    assert out2.status == "timeout"
+    assert out2.error_code == "SEQUENCE_TIMEOUT"
+    assert out2.diagnostics["secondary_abort"]["error_code"] == "CAPTURE_ERROR"
+    assert out2.business_commands_sent == 1
+    assert [c for c, _ in tx2.business_commands] == ["click"]
+
+    # Case 3：仅回执后抓基线抛错（无急停、预算充足）-> 主错误 CAPTURE_ERROR，后续 0 HID
+    clock3 = FakeClock(33200.0)
+    cap3 = ProgrammableCapture(f_form, clock=clock3)
+    clicked3 = [False]
+
+    def _on_click3(cmd: str, _p: dict[str, Any] | None, _idx: int) -> None:
+        if cmd == "click":
+            clicked3[0] = True
+            cap3.set_error("uvc read failed")
+
+    tx3 = ScriptedTransport(on_send=_on_click3)
+    out3 = execute_map_run(
+        snapshot,
+        ["open_confirm_only", "back_to_form"],
+        capture=cap3,
+        transport=tx3,
+        clock=clock3,
+        sleep_fn=_sleep_and_tick(clock3, cap3),
+    )
+    assert out3.ok is False
+    assert out3.error_code == "CAPTURE_ERROR"
+    assert out3.business_commands_sent == 1
+    assert [c for c, _ in tx3.business_commands] == ["click"]
+
+
+def test_r4_p2_1_phase1_default_wait_and_type_behavior_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第四轮 P2-1 回归：Phase 1 默认参数下 run_wait_for_condition 与多片 type 取消行为保持原语义。"""
+    import ai_peripheral_mcp.sequence as seq_mod
+    from ai_peripheral_mcp.sequence import (
+        WaitSpec,
+        execute_sequence,
+        run_wait_for_condition,
+        validate_sequence_steps,
+    )
+
+    snapshot, patches = _build_workflow_snapshot(tmp_path)
+    f_confirm = _render_scene(patches, ["modal_header", "btn_submit"])
+
+    # 1. Phase 1 默认 run_wait_for_condition：匹配期间置 stop_event，默认路径仍保持原成功语义
+    clock1 = FakeClock(34000.0)
+    cap1 = ProgrammableCapture(f_confirm, clock=clock1, grab_seq=2)
+    ev1 = threading.Event()
+    real_match = seq_mod.match_template
+
+    def _match_sets_ev(*args: Any, **kwargs: Any) -> Any:
+        res = real_match(*args, **kwargs)
+        ev1.set()
+        return res
+
+    monkeypatch.setattr(seq_mod, "match_template", _match_sets_ev)
+    spec = WaitSpec(
+        mode="template_present",
+        template_id="modal_header",
+        loaded_template=snapshot.anchors["modal_header"],
+        timeout_ms=500,
+        poll_ms=50,
+        settle_delay_ms=0,
+    )
+    wres = run_wait_for_condition(
+        cap1, spec, stop_event=ev1, clock=clock1, sleep_fn=clock1.sleep
+    )
+    assert wres.ok is True
+
+    # 2. Phase 1 默认 execute_sequence 多片 type：第 1 片后置 stop_event，不新增 release_all
+    ev2 = threading.Event()
+    rel_calls = [0]
+
+    def _on_chunk1(cmd: str, _p: dict[str, Any] | None, _idx: int) -> None:
+        if cmd == "type":
+            ev2.set()
+
+    def _rel() -> bool:
+        rel_calls[0] += 1
+        return True
+
+    tx2 = ScriptedTransport(on_send=_on_chunk1)
+    steps = validate_sequence_steps(
+        [{"action": "type", "text": "A" * 200}],
+        template_store=snapshot,
+    )
+    seq_out = execute_sequence(
+        steps,
+        capture=cap1,
+        transport=tx2,
+        command_timeout_s=1.0,
+        stop_event=ev2,
+        release_all_fn=_rel,
+        clock=clock1,
+        sleep_fn=clock1.sleep,
+    )
+    assert seq_out.ok is False
+    assert seq_out.error_code == "CANCELLED"
+    assert seq_out.release_all_attempted is False
+    assert rel_calls[0] == 0
+
+
+def test_r4_p2_2_mock_transport_pre_write_check_normalizes_write_started_false() -> None:
+    """第四轮 P2-2 回归：MockTransport.send_command 在 pre_write_check 抛 TransportError 时规范化为 write_started=False / may_have_taken_effect=False。"""
+    tx = MockTransport()
+    tx.connect()
+
+    def _reject_hook() -> None:
+        raise TransportError(
+            ErrorCode.SERIAL_TIMEOUT,
+            "pre-write hook rejected",
+            may_have_taken_effect=True,
+            write_started=None,
+        )
+
+    with pytest.raises(TransportError) as exc_info:
+        tx.send_command(
+            "click",
+            {"x": 1000, "y": 1000, "btn": "left", "clicks": 1},
+            pre_write_check=_reject_hook,
+        )
+    assert exc_info.value.write_started is False
+    assert exc_info.value.may_have_taken_effect is False
+    assert tx.sent_frames == []
+    assert tx.raw_frames == []

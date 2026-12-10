@@ -3210,6 +3210,36 @@ def _anchor_scores_summary(ev: NodeStateEvaluation | None) -> dict[str, dict[str
     }
 
 
+class FrameSeqGuard:
+    """运行级共享帧序号高水位守卫，跨边、跨等待与跨派发单调跟踪 ``(session_gen, grab_seq)``。"""
+
+    def __init__(self) -> None:
+        self._high_water: tuple[int, int] | None = None
+
+    @property
+    def high_water(self) -> tuple[int, int] | None:
+        return self._high_water
+
+    def is_regressed(self, seq: tuple[int, int]) -> bool:
+        return self._high_water is not None and seq < self._high_water
+
+    def observe(self, seq: tuple[int, int]) -> tuple[int, int]:
+        if self._high_water is None or seq > self._high_water:
+            self._high_water = seq
+        return self._high_water
+
+    def check_and_observe(
+        self, seq: tuple[int, int]
+    ) -> tuple[bool, tuple[int, int] | None]:
+        """检查 ``seq`` 是否低于当前高水位；未倒退则推进高水位并返回 ``(True, prev_hw)``。"""
+        prev = self._high_water
+        if prev is not None and seq < prev:
+            return (False, prev)
+        if prev is None or seq > prev:
+            self._high_water = seq
+        return (True, prev)
+
+
 def wait_for_node_state(
     capture: ScreenCapture,
     snapshot: MapSnapshot,
@@ -3225,6 +3255,7 @@ def wait_for_node_state(
     stop_generation_getter: Callable[[], int] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] | None = None,
+    frame_guard: FrameSeqGuard | None = None,
 ) -> NodeWaitResult:
     """轮询新采集帧等待目标节点条件满足（纯观察，绝不发送 HID）。"""
     if not isinstance(snapshot, MapSnapshot):
@@ -3356,6 +3387,8 @@ def wait_for_node_state(
                 may_have_taken_effect=False,
             )
         effective_baseline = (base_frame.session_gen, base_frame.grab_seq)
+        if frame_guard is not None:
+            frame_guard.observe(effective_baseline)
         if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
             return NodeWaitResult(
                 ok=False,
@@ -3434,7 +3467,11 @@ def wait_for_node_state(
                 may_have_taken_effect=False,
             )
 
-    high_water_seq: tuple[int, int] = effective_baseline
+    if frame_guard is not None:
+        frame_guard.observe(effective_baseline)
+        high_water_seq: tuple[int, int] = frame_guard.high_water or effective_baseline
+    else:
+        high_water_seq = effective_baseline
     last_eval: NodeStateEvaluation | None = None
     samples = 0
     poll_attempts = 0
@@ -3520,8 +3557,17 @@ def wait_for_node_state(
         if frame_age > valid_max_age:
             saw_stale_frame = True
             last_stale_age_s = frame_age
-        if seq_token > high_water_seq:
+        effective_hw = high_water_seq
+        if (
+            frame_guard is not None
+            and frame_guard.high_water is not None
+            and frame_guard.high_water > effective_hw
+        ):
+            effective_hw = frame_guard.high_water
+        if seq_token > effective_hw:
             high_water_seq = seq_token
+            if frame_guard is not None:
+                frame_guard.observe(seq_token)
             if frame_age <= valid_max_age:
                 samples += 1
                 try:
@@ -3791,7 +3837,14 @@ def wait_for_node_state(
         )
 
     diag_seq = (diag_frame.session_gen, diag_frame.grab_seq)
-    if diag_seq < high_water_seq or diag_seq < effective_baseline:
+    effective_diag_hw = high_water_seq
+    if (
+        frame_guard is not None
+        and frame_guard.high_water is not None
+        and frame_guard.high_water > effective_diag_hw
+    ):
+        effective_diag_hw = frame_guard.high_water
+    if diag_seq < effective_diag_hw or diag_seq < effective_baseline:
         return NodeWaitResult(
             ok=False,
             status="error",
@@ -3800,7 +3853,7 @@ def wait_for_node_state(
             samples=samples,
             detail=(
                 f"Diagnosis frame sequence {list(diag_seq)} regressed behind "
-                f"high-water {list(high_water_seq)} / baseline {list(effective_baseline)}"
+                f"high-water {list(effective_diag_hw)} / baseline {list(effective_baseline)}"
             ),
             error_code=MapErrorCode.STALE_MATCH_FRAME.value,
             evaluation=last_eval,
@@ -3809,7 +3862,7 @@ def wait_for_node_state(
                 "expected_node": target_node.node_id,
                 "observed_node": None,
                 "reason": "diag_frame_seq_regressed",
-                "high_water_seq": list(high_water_seq),
+                "high_water_seq": list(effective_diag_hw),
                 "baseline_seq": list(effective_baseline),
                 "observed_seq": list(diag_seq),
             },
@@ -3836,7 +3889,7 @@ def wait_for_node_state(
             },
             may_have_taken_effect=False,
         )
-    if diag_seq <= high_water_seq or diag_seq <= effective_baseline:
+    if diag_seq <= effective_diag_hw or diag_seq <= effective_baseline:
         return NodeWaitResult(
             ok=False,
             status="error",
@@ -3845,7 +3898,7 @@ def wait_for_node_state(
             samples=samples,
             detail=(
                 f"Diagnosis frame sequence {list(diag_seq)} is not strictly newer "
-                f"than high-water {list(high_water_seq)} and baseline "
+                f"than high-water {list(effective_diag_hw)} and baseline "
                 f"{list(effective_baseline)}"
             ),
             error_code=MapErrorCode.STALE_MATCH_FRAME.value,
@@ -3855,12 +3908,14 @@ def wait_for_node_state(
                 "expected_node": target_node.node_id,
                 "observed_node": None,
                 "reason": "diag_frame_not_newer_than_high_water",
-                "high_water_seq": list(high_water_seq),
+                "high_water_seq": list(effective_diag_hw),
                 "baseline_seq": list(effective_baseline),
                 "observed_seq": list(diag_seq),
             },
             may_have_taken_effect=False,
         )
+    if frame_guard is not None:
+        frame_guard.observe(diag_seq)
 
     # detect_current_node 前再次复检年龄、急停与总截止
     if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
@@ -4076,6 +4131,8 @@ class _GuardedCapture(ScreenCapture):
         stop_event: threading.Event | None,
         expected_stop_generation: int | None,
         stop_generation_getter: Callable[[], int] | None,
+        frame_guard: FrameSeqGuard | None = None,
+        deadline_monotonic: float | None = None,
     ) -> None:
         self._inner = inner
         self._expected_resolution = expected_resolution
@@ -4084,12 +4141,17 @@ class _GuardedCapture(ScreenCapture):
         self._stop_event = stop_event
         self._expected_stop_generation = expected_stop_generation
         self._stop_generation_getter = stop_generation_getter
+        self._frame_guard = frame_guard if frame_guard is not None else FrameSeqGuard()
+        self._deadline_monotonic = deadline_monotonic
         self.abort_reason: str | None = None
         self.abort_message: str | None = None
         self.abort_frame: CapturedFrame | None = None
         self.abort_diagnostics: dict[str, Any] = {}
         self.last_valid_frame: CapturedFrame | None = None
-        self.max_seen_seq: tuple[int, int] | None = None
+
+    @property
+    def max_seen_seq(self) -> tuple[int, int] | None:
+        return self._frame_guard.high_water
 
     def record_abort(
         self,
@@ -4107,8 +4169,7 @@ class _GuardedCapture(ScreenCapture):
         self.abort_diagnostics = dict(diagnostics) if diagnostics else {}
 
     def observe_seq(self, seq: tuple[int, int]) -> None:
-        if self.max_seen_seq is None or seq > self.max_seen_seq:
-            self.max_seen_seq = seq
+        self._frame_guard.observe(seq)
 
     def start(self) -> None:
         self._inner.start()
@@ -4136,7 +4197,36 @@ class _GuardedCapture(ScreenCapture):
             frame = self._inner.get_latest_frame_meta()
             bgr = frame_to_bgr_array(frame.frame)
         except Exception as exc:
-            self.record_abort("CAPTURE_ERROR", f"Capture error: {exc}")
+            # P1-4：抓帧失败时按优先级判定主错误：CANCELLED > SEQUENCE_TIMEOUT > CAPTURE_ERROR，
+            # 并将抓帧异常附入 diagnostics.secondary_abort
+            cap_secondary = {
+                "secondary_abort": {
+                    "error_code": "CAPTURE_ERROR",
+                    "message": f"Capture error: {exc}",
+                }
+            }
+            if _is_stop_triggered(
+                self._stop_event,
+                self._expected_stop_generation,
+                self._stop_generation_getter,
+            ):
+                self.record_abort(
+                    "CANCELLED",
+                    "Map run cancelled during capture check",
+                    diagnostics=cap_secondary,
+                )
+            elif (
+                self._deadline_monotonic is not None
+                and (self._deadline_monotonic - self._clock())
+                <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S
+            ):
+                self.record_abort(
+                    "SEQUENCE_TIMEOUT",
+                    "Map run deadline exceeded during capture check",
+                    diagnostics=cap_secondary,
+                )
+            else:
+                self.record_abort("CAPTURE_ERROR", f"Capture error: {exc}")
             raise
         if _is_stop_triggered(
             self._stop_event,
@@ -4182,10 +4272,12 @@ class _GuardedCapture(ScreenCapture):
             )
             raise RuntimeError(msg)
         seen_seq = (frame.session_gen, frame.grab_seq)
-        # P0-2：拒绝倒退帧（仅允许相等重复读或 session_gen/grab_seq 元组推进），一旦倒退粘性中止
-        if self.max_seen_seq is not None and seen_seq < self.max_seen_seq:
+        # P0-1 / P0-2：通过运行级共享 FrameSeqGuard 拒绝倒退帧，一旦倒退粘性中止
+        ok_seq, prev_hw = self._frame_guard.check_and_observe(seen_seq)
+        if not ok_seq:
+            assert prev_hw is not None
             msg = (
-                f"Captured frame sequence regressed from {list(self.max_seen_seq)} "
+                f"Captured frame sequence regressed from {list(prev_hw)} "
                 f"to {list(seen_seq)}"
             )
             self.record_abort(
@@ -4194,14 +4286,12 @@ class _GuardedCapture(ScreenCapture):
                 frame=frame,
                 diagnostics={
                     "reason": "frame_seq_regressed",
-                    "max_seen_seq": list(self.max_seen_seq),
+                    "max_seen_seq": list(prev_hw),
                     "observed_seq": list(seen_seq),
                 },
             )
             raise RuntimeError(msg)
         self.last_valid_frame = frame
-        if self.max_seen_seq is None or seen_seq > self.max_seen_seq:
-            self.max_seen_seq = seen_seq
         return frame
 
 
@@ -4254,17 +4344,24 @@ class _GuardedHidTransport(HidTransport):
         self.abort_message: str | None = None
         self.abort_frame: CapturedFrame | None = None
         self.abort_diagnostics: dict[str, Any] = {}
+        self.supports_pre_write_check = bool(
+            getattr(inner, "supports_pre_write_check", False)
+        )
         try:
             sig = inspect.signature(inner.send_command)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
             self._inner_accepts_pre_write_check = (
-                "pre_write_check" in sig.parameters
-                or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD
-                    for p in sig.parameters.values()
-                )
+                "pre_write_check" in sig.parameters or has_var_kw
+            )
+            self._inner_accepts_deadline_monotonic = (
+                "deadline_monotonic" in sig.parameters or has_var_kw
             )
         except (TypeError, ValueError):
             self._inner_accepts_pre_write_check = False
+            self._inner_accepts_deadline_monotonic = False
 
     def record_abort(
         self,
@@ -4303,7 +4400,22 @@ class _GuardedHidTransport(HidTransport):
             self._last_pre_dispatch_high_water = seq
 
     def get_verify_frame_floor(self) -> tuple[int, int] | None:
-        return self._last_pre_dispatch_high_water
+        """P1-1：返回包含回执后基线与此前运行高水位的严格单调下限，verify 仅接受严格大于此下限的新帧。"""
+        candidates: list[tuple[int, int]] = []
+        if self._edge_high_water_seq is not None:
+            candidates.append(self._edge_high_water_seq)
+        if self._last_pre_dispatch_high_water is not None:
+            candidates.append(self._last_pre_dispatch_high_water)
+        if self.last_post_cmd_frame is not None:
+            candidates.append(
+                (
+                    self.last_post_cmd_frame.session_gen,
+                    self.last_post_cmd_frame.grab_seq,
+                )
+            )
+        if self._capture.max_seen_seq is not None:
+            candidates.append(self._capture.max_seen_seq)
+        return max(candidates) if candidates else None
 
     @property
     def edge_high_water_seq(self) -> tuple[int, int] | None:
@@ -4401,15 +4513,17 @@ class _GuardedHidTransport(HidTransport):
         *,
         timeout_s: float | None = None,
         pre_write_check: Callable[[], None] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> TransportResponse:
         if cmd in _NON_BUSINESS_COMMANDS:
+            extra_kw: dict[str, Any] = {}
             if self._inner_accepts_pre_write_check:
-                return self._inner.send_command(
-                    cmd, params, timeout_s=timeout_s, pre_write_check=pre_write_check
-                )
-            if pre_write_check is not None:
+                extra_kw["pre_write_check"] = pre_write_check
+            elif pre_write_check is not None:
                 pre_write_check()
-            return self._inner.send_command(cmd, params, timeout_s=timeout_s)
+            if self._inner_accepts_deadline_monotonic:
+                extra_kw["deadline_monotonic"] = deadline_monotonic
+            return self._inner.send_command(cmd, params, timeout_s=timeout_s, **extra_kw)
 
         pending_match = self._pending_match_frame if cmd == "click" else None
         if cmd == "click":
@@ -4580,19 +4694,35 @@ class _GuardedHidTransport(HidTransport):
                 pre_write_check()
             _probe_and_validate()
 
+        # P1-2：计算底层 transport 时钟域下的绝对 deadline，确保 pre_write_check 耗时计入串口预算
+        effective_abs_deadline = (
+            min(self._deadline_monotonic, deadline_monotonic)
+            if deadline_monotonic is not None
+            else self._deadline_monotonic
+        )
+        inner_clock = getattr(self._inner, "_clock", None)
+        if inner_clock is self._clock or (
+            inner_clock is None and self._clock is time.monotonic
+        ):
+            tx_deadline = effective_abs_deadline
+        else:
+            ref_clock = inner_clock if callable(inner_clock) else time.monotonic
+            tx_deadline = ref_clock() + max(0.0, effective_abs_deadline - self._clock())
+
         try:
+            call_kw: dict[str, Any] = {}
             if self._inner_accepts_pre_write_check:
-                resp = self._inner.send_command(
-                    cmd,
-                    params,
-                    timeout_s=effective_timeout_s,
-                    pre_write_check=_final_pre_write_check,
-                )
+                call_kw["pre_write_check"] = _final_pre_write_check
             else:
                 _final_pre_write_check()
-                resp = self._inner.send_command(
-                    cmd, params, timeout_s=effective_timeout_s
-                )
+            if self._inner_accepts_deadline_monotonic:
+                call_kw["deadline_monotonic"] = tx_deadline
+            resp = self._inner.send_command(
+                cmd,
+                params,
+                timeout_s=effective_timeout_s,
+                **call_kw,
+            )
         except TransportError as exc:
             # P1-D：优先按 write_started 判定是否实际进入底层写出；None 时回退到 may_have_taken_effect
             if exc.write_started is True or (
@@ -4600,6 +4730,18 @@ class _GuardedHidTransport(HidTransport):
             ):
                 self.business_commands_sent += 1
                 self.transport_may_have_taken_effect = True
+            elif exc.write_started is False and (
+                "[SEQUENCE_TIMEOUT]" in exc.message
+                or (
+                    self._deadline_monotonic - self._clock()
+                    <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S
+                )
+            ):
+                self.record_abort(
+                    "SEQUENCE_TIMEOUT",
+                    exc.message or "Map run deadline exceeded before serial write",
+                )
+                self.pre_dispatch_aborted = True
             raise
 
         # 只要 inner.send_command 正常返回（无论 resp.ok 真假），命令均已实际写出
@@ -4662,6 +4804,12 @@ class _GuardedHidTransport(HidTransport):
                 cand = self._capture.get_latest_frame_meta()
             except Exception as exc:
                 self.last_post_cmd_frame = None
+                cap_secondary = {
+                    "secondary_abort": {
+                        "error_code": "CAPTURE_ERROR",
+                        "message": f"Post-command baseline capture failed: {exc}",
+                    }
+                }
                 if _is_stop_triggered(
                     self._stop_event,
                     self._expected_stop_generation,
@@ -4670,6 +4818,7 @@ class _GuardedHidTransport(HidTransport):
                     self.record_abort(
                         "CANCELLED",
                         "Map run cancelled during post-command baseline capture",
+                        diagnostics=cap_secondary,
                     )
                 elif (
                     self._deadline_monotonic - self._clock()
@@ -4678,6 +4827,7 @@ class _GuardedHidTransport(HidTransport):
                     self.record_abort(
                         "SEQUENCE_TIMEOUT",
                         "Map run deadline exceeded during post-command baseline capture",
+                        diagnostics=cap_secondary,
                     )
                 elif self._capture.abort_reason is not None:
                     self.record_abort(
@@ -4965,6 +5115,7 @@ def execute_map_run(
     edge_results: list[dict[str, Any]] = []
     last_frame: CapturedFrame | None = None
 
+    frame_guard = FrameSeqGuard()
     guarded_capture = _GuardedCapture(
         capture,
         expected_resolution=expected_resolution,
@@ -4973,6 +5124,8 @@ def execute_map_run(
         stop_event=stop_event,
         expected_stop_generation=expected_stop_gen,
         stop_generation_getter=stop_generation_getter,
+        frame_guard=frame_guard,
+        deadline_monotonic=deadline,
     )
     guarded_transport = _GuardedHidTransport(
         transport,
@@ -4988,23 +5141,56 @@ def execute_map_run(
     )
 
     def _sticky_abort() -> tuple[str, str, dict[str, Any], CapturedFrame | None] | None:
-        if guarded_capture.abort_reason is not None:
-            return (
+        cap_abort: tuple[str, str, dict[str, Any], CapturedFrame | None] | None = (
+            (
                 guarded_capture.abort_reason,
                 guarded_capture.abort_message
                 or f"Capture guard aborted: {guarded_capture.abort_reason}",
                 dict(guarded_capture.abort_diagnostics),
                 guarded_capture.abort_frame,
             )
-        if guarded_transport.abort_reason is not None:
-            return (
+            if guarded_capture.abort_reason is not None
+            else None
+        )
+        tx_abort: tuple[str, str, dict[str, Any], CapturedFrame | None] | None = (
+            (
                 guarded_transport.abort_reason,
                 guarded_transport.abort_message
                 or f"Transport guard aborted: {guarded_transport.abort_reason}",
                 dict(guarded_transport.abort_diagnostics),
                 guarded_transport.abort_frame,
             )
-        return None
+            if guarded_transport.abort_reason is not None
+            else None
+        )
+        if cap_abort is None:
+            return tx_abort
+        if tx_abort is None:
+            return cap_abort
+
+        # P1-4：急停 CANCELLED > 总截止 SEQUENCE_TIMEOUT > 其他粘性异常；被降级异常附入 secondary_abort
+        def _abort_rank(code: str) -> int:
+            if code == "CANCELLED":
+                return 0
+            if code == "SEQUENCE_TIMEOUT":
+                return 1
+            return 2
+
+        primary, secondary = (
+            (tx_abort, cap_abort)
+            if _abort_rank(tx_abort[0]) < _abort_rank(cap_abort[0])
+            else (cap_abort, tx_abort)
+        )
+        merged_diag = dict(primary[2])
+        if (
+            secondary[0] != primary[0]
+            and "secondary_abort" not in merged_diag
+        ):
+            merged_diag["secondary_abort"] = {
+                "error_code": secondary[0],
+                "message": secondary[1],
+            }
+        return (primary[0], primary[1], merged_diag, primary[3] or secondary[3])
 
     def _status_for_abort_code(
         code: str,
@@ -5134,6 +5320,25 @@ def execute_map_run(
                     "expected_clicks": 1,
                     "configured_clicks": irrev_clicks,
                     "policy": "Each physical click on an irreversible edge must pass an individual gate",
+                },
+            )
+
+        # P1-3：不可逆边强制要求底层传输支持实际写前 pre_write_check 线性化点，绝不退回调用前检查
+        if getattr(transport, "supports_pre_write_check", False) is not True:
+            return _make_failure(
+                status="blocked",
+                error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                message=(
+                    f"Irreversible edge {irrev_edge.edge_id!r} requires a transport "
+                    "with supports_pre_write_check=True so final gate validation runs "
+                    "immediately before wire write"
+                ),
+                failure_phase="gate",
+                blocked_edges=blocked,
+                safe_prefix_edges=safe_prefix,
+                diagnostics={
+                    "reason": "transport_missing_pre_write_check",
+                    "transport_type": type(transport).__name__,
                 },
             )
 
@@ -6150,6 +6355,7 @@ def execute_map_run(
             stop_generation_getter=stop_generation_getter,
             clock=clock,
             sleep_fn=sleep_fn,
+            frame_guard=frame_guard,
         )
         if wait_res.last_frame is not None:
             last_frame = wait_res.last_frame

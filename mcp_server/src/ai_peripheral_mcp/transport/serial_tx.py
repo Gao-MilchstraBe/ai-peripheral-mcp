@@ -157,8 +157,14 @@ class SerialPortLike(Protocol):
         """关闭底层串口流。"""
 
 
+_SERIAL_CLEANUP_RESERVE_S = 0.05
+_SERIAL_DEADLINE_EPSILON_S = 1e-9
+
+
 class SerialTransport(HidTransport):
     """ESP32-S3 UART0 JSONL 同步串口驱动。"""
+
+    supports_pre_write_check: bool = True
 
     def __init__(
         self,
@@ -170,6 +176,7 @@ class SerialTransport(HidTransport):
         serial_io: SerialPortLike | None = None,
         serial_factory: Callable[[], Any] | None = None,
         fault_injector: FaultInjector | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not isinstance(port, str) or "\x00" in port:
             raise ValueError(
@@ -209,6 +216,7 @@ class SerialTransport(HidTransport):
         self._serial: SerialPortLike | None = serial_io
         self._active_session = False
         self._fault_injector: FaultInjector | None = fault_injector
+        self._clock: Callable[[], float] = clock
 
     @property
     def connected(self) -> bool:
@@ -459,6 +467,7 @@ class SerialTransport(HidTransport):
         timeout_s: float | None = None,
         allow_pre_write_reconnect: bool = True,
         pre_write_check: Callable[[], None] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> TransportResponse:
         """在已持有 ``self._lock`` 的前提下执行严格单次 JSONL 请求—回执交互（绝不重发已写出指令）。"""
         # 预校验 JSONL 可序列化性与 512B 帧长限制，避免非法负载消耗 _next_id 或触发无谓重连
@@ -540,11 +549,47 @@ class SerialTransport(HidTransport):
                     write_started=False,
                 ) from check_exc
 
+        # P1-2：若传入绝对 deadline，在 pre_write_check 完成后、真正写出前按剩余预算重新收紧串口读写超时
+        assert self._serial is not None
+        if deadline_monotonic is not None:
+            remaining = (
+                deadline_monotonic
+                - self._clock()
+                - _SERIAL_CLEANUP_RESERVE_S
+                - _SERIAL_DEADLINE_EPSILON_S
+            )
+            if remaining <= 0.0:
+                raise TransportError(
+                    ErrorCode.SERIAL_TIMEOUT,
+                    f"[SEQUENCE_TIMEOUT] Deadline exceeded before writing {cmd!r}",
+                    may_have_taken_effect=False,
+                    write_started=False,
+                )
+            effective_timeout = min(effective_timeout, remaining)
+            try:
+                self._serial.timeout = effective_timeout
+                self._serial.write_timeout = effective_timeout
+            except BaseException as cfg_exc:
+                if _is_disconnect_io_error(cfg_exc) and self._owns_serial:
+                    self._close_serial_handle_locked()
+                raise self._classify_io_exception(
+                    cfg_exc,
+                    cmd=cmd,
+                    req_id=req_id,
+                    may_have_taken_effect=False,
+                ) from cfg_exc
+
         self._next_id += 1
 
         # 阶段 2：写出 JSONL 帧并读取匹配 req_id 的单行回执；一旦进入 write()，指令即可能已送达固件生效，严禁重发
-        assert self._serial is not None
-        deadline = time.monotonic() + effective_timeout
+        now_stage2 = self._clock()
+        if deadline_monotonic is not None:
+            deadline = min(
+                now_stage2 + effective_timeout,
+                deadline_monotonic - _SERIAL_CLEANUP_RESERVE_S,
+            )
+        else:
+            deadline = now_stage2 + effective_timeout
         max_stale_frames = 8
         stale_discarded = 0
 
@@ -637,7 +682,7 @@ class SerialTransport(HidTransport):
                 and stale_discarded < max_stale_frames
             ):
                 stale_discarded += 1
-                remaining = deadline - time.monotonic()
+                remaining = deadline - self._clock()
                 if remaining <= 0.0:
                     raise TransportError(
                         ErrorCode.SERIAL_TIMEOUT,
@@ -702,6 +747,7 @@ class SerialTransport(HidTransport):
         *,
         timeout_s: float | None = None,
         pre_write_check: Callable[[], None] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> TransportResponse:
         """发送单条 JSONL 指令并同步等待匹配 ``id`` 的回执。
 
@@ -720,6 +766,7 @@ class SerialTransport(HidTransport):
                     timeout_s=timeout_s,
                     allow_pre_write_reconnect=True,
                     pre_write_check=pre_write_check,
+                    deadline_monotonic=deadline_monotonic,
                 )
             except TransportError as exc:
                 if exc.may_have_taken_effect and should_auto_release_on_error(cmd):

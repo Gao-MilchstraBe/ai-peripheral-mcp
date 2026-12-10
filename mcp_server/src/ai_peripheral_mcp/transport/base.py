@@ -166,6 +166,9 @@ class TransportStatus:
 class HidTransport(ABC):
     """控制机到 ESP32-S3 的指令传输抽象。"""
 
+    # 仅在实现确实于真正写出底层字节之前调用 pre_write_check 时设为 True（不可逆边门禁依赖）
+    supports_pre_write_check: bool = False
+
     @abstractmethod
     def connect(self) -> None:
         """建立连接（real 模式须先设 DTR/RTS=False 再 open，且连上后补发 release_all）。"""
@@ -182,12 +185,14 @@ class HidTransport(ABC):
         *,
         timeout_s: float | None = None,
         pre_write_check: Callable[[], None] | None = None,
+        deadline_monotonic: float | None = None,
     ) -> TransportResponse:
         """发送单条 JSONL 指令并同步等待回执。
 
         注意：非幂等指令超时或异常时绝不可自动重发；
         若 cmd 属于 PRESS_STATE_COMMANDS，异常后立即触发有限次重试的 release_all。
-        可选 ``pre_write_check`` 在所有写前准备/重连完成后、真正写出底层字节之前调用。
+        可选 ``pre_write_check`` 在所有写前准备/重连完成后、真正写出底层字节之前调用；
+        可选 ``deadline_monotonic`` 用于在 hook 完成后重新按绝对截止时间收紧读写超时。
         """
 
     @abstractmethod
