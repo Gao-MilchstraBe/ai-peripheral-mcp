@@ -1,21 +1,22 @@
-"""控制地图（Phase 2）数据模型、受控资产库与边编译器。
-
-本模块只做**无副作用**的资产读写、Schema/图校验与步骤编译，不执行 HID：
+"""控制地图（Phase 2）数据模型、受控资产库、边编译器与按边执行器。
 
 - ``MapStore``：不可变地图目录（``<map_id>/map.json`` + ``anchors/*.png``）的
   保存/加载/列表；所有读取先验路径、字节上限、``sha256`` 与图像守卫；
 - ``MapSnapshot``：一次读取得到的同一份内存快照，实现 ``TemplateProvider``，
-  供 ``validate_sequence_steps`` 与后续执行共用，避免“校验旧图、执行新图”；
+  供 ``validate_sequence_steps`` 与执行器共用，避免“校验旧图、执行新图”；
 - ``compile_edge`` / ``compile_path``：把地图边的 ``anchor_id`` / ``text_param``
-  翻译为 Phase 1 步骤，并复用现有白名单、坐标、预算与模板守卫。
+  翻译为 Phase 1 步骤，并复用现有白名单、坐标、预算与模板守卫；
+- ``evaluate_node_state`` / ``detect_current_node`` / ``wait_for_node_state`` /
+  ``execute_map_run``：单帧原子节点判定、全节点诊断、基于 ``grab_seq`` 的节点等待，
+  以及带不可逆门禁、分辨率守卫、急停代次与效果聚合的显式路径执行器。
 
 设计依据见 docs/design-control-map-phase2.md。首版不支持覆写、自动寻路与全局模板导入。
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import StrEnum
 import hashlib
@@ -25,25 +26,48 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
+import time
+from typing import Any, Literal
 import uuid
-from typing import Any
 
+import numpy as np
+
+from ai_peripheral_mcp.capture.base import (
+    CapturedFrame,
+    CaptureStatus,
+    ScreenCapture,
+    frame_to_bgr_array,
+)
 from ai_peripheral_mcp.config import (
+    DEFAULT_COMMAND_TIMEOUT_S,
+    DEFAULT_MAX_MAP_EDGES,
+    DEFAULT_MAX_SEQUENCE_DURATION_S,
     DEFAULT_MAX_SEQUENCE_STEPS,
     HARD_MAX_SEQUENCE_STEPS,
 )
 from ai_peripheral_mcp.protocol import (
     ErrorCode,
     ProtocolError,
+    TransportError,
+    TransportResponse,
     region_to_pixel_box,
     validate_region,
 )
 from ai_peripheral_mcp.sequence import (
+    DEFAULT_MAX_FRAME_AGE_S,
+    HARD_MAX_HID_COMMANDS,
+    HARD_MAX_TOTAL_CHARS,
     SEQUENCE_ACTIONS,
+    SequenceOutcome,
     ValidatedStep,
+    _CLEANUP_RESERVE_S,
+    _sleep_interruptibly,
     count_validated_steps_budget,
+    execute_sequence,
     validate_sequence_steps,
 )
+from ai_peripheral_mcp.transport.base import HidTransport, TransportStatus
 from ai_peripheral_mcp.vision import (
     DEFAULT_AMBIGUITY_MARGIN,
     DEFAULT_MATCH_THRESHOLD,
@@ -51,8 +75,11 @@ from ai_peripheral_mcp.vision import (
     DEFAULT_MAX_TEMPLATE_PIXELS,
     MIN_TEMPLATE_STD,
     LoadedTemplate,
+    TemplateMatchResult,
+    VisionResolutionError,
     decode_template_bytes,
     encode_template_png,
+    match_template,
 )
 
 SCHEMA_VERSION = 1
@@ -2758,3 +2785,1948 @@ def _fsync_dir(path: Path) -> None:
         pass
     finally:
         os.close(fd)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 PR2：节点判定、等待与显式路径执行器
+# ---------------------------------------------------------------------------
+
+_NON_BUSINESS_COMMANDS: frozenset[str] = frozenset({"ping", "release_all"})
+_DEADLINE_EPSILON_S = 1e-9
+
+
+def _require_positive_finite_float(value: Any, *, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG,
+            f"{field} must be a finite positive number, got {value!r}",
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval <= 0.0:
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG,
+            f"{field} must be a finite positive number, got {value!r}",
+        )
+    return fval
+
+
+def _frame_meta_dict(frame: CapturedFrame | None) -> dict[str, Any] | None:
+    if frame is None:
+        return None
+    return {
+        "session_gen": frame.session_gen,
+        "grab_seq": frame.grab_seq,
+        "captured_monotonic": round(frame.captured_monotonic, 6),
+    }
+
+
+def _is_edge_irreversible(edge: EdgeSpec, control_map: ControlMap) -> bool:
+    return bool(edge.irreversible or control_map.nodes[edge.to_node].irreversible)
+
+
+def _is_stop_triggered(
+    stop_event: threading.Event | None,
+    expected_stop_generation: int | None,
+    stop_generation_getter: Callable[[], int] | None,
+) -> bool:
+    if stop_event is not None and stop_event.is_set():
+        return True
+    if (
+        stop_generation_getter is not None
+        and expected_stop_generation is not None
+        and stop_generation_getter() != expected_stop_generation
+    ):
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class AnchorEvalResult:
+    """单个锚点在单帧上的匹配评估结果。"""
+
+    anchor_id: str
+    role: Literal["all_of", "none_of"]
+    status: str
+    score: float
+    second_best_score: float | None
+    passed: bool
+    match: TemplateMatchResult | None = None
+
+    def to_public_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "role": self.role,
+            "status": self.status,
+            "score": round(self.score, 5),
+            "passed": self.passed,
+        }
+        if self.second_best_score is not None:
+            payload["second_best_score"] = round(self.second_best_score, 5)
+        return payload
+
+
+@dataclass(frozen=True)
+class NodeStateEvaluation:
+    """单个节点在同一帧上的原子评估结果。"""
+
+    node_id: str
+    matched: bool
+    all_of_passed: bool
+    none_of_passed: bool
+    anchor_results: Mapping[str, AnchorEvalResult]
+    min_all_of_score: float | None
+    max_none_of_score: float | None
+    ambiguous_anchors: tuple[str, ...] = ()
+
+    def to_public_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "matched": self.matched,
+            "all_of_passed": self.all_of_passed,
+            "none_of_passed": self.none_of_passed,
+            "min_all_of_score": (
+                round(self.min_all_of_score, 5)
+                if self.min_all_of_score is not None
+                else None
+            ),
+            "max_none_of_score": (
+                round(self.max_none_of_score, 5)
+                if self.max_none_of_score is not None
+                else None
+            ),
+            "ambiguous_anchors": list(self.ambiguous_anchors),
+            "anchors": {
+                aid: res.to_public_dict()
+                for aid, res in self.anchor_results.items()
+            },
+        }
+
+
+@dataclass(frozen=True)
+class NodeDetectionResult:
+    """全地图节点在同一帧上的唯一性诊断结果。"""
+
+    status: Literal["matched", "unknown", "ambiguous"]
+    node_id: str | None
+    matched_nodes: tuple[str, ...]
+    evaluations: Mapping[str, NodeStateEvaluation]
+    error_code: str | None = None
+
+    def to_public_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "status": self.status,
+            "node_id": self.node_id,
+            "matched_nodes": list(self.matched_nodes),
+            "node_scores": {
+                nid: {
+                    "matched": ev.matched,
+                    "min_all_of_score": (
+                        round(ev.min_all_of_score, 5)
+                        if ev.min_all_of_score is not None
+                        else None
+                    ),
+                    "max_none_of_score": (
+                        round(ev.max_none_of_score, 5)
+                        if ev.max_none_of_score is not None
+                        else None
+                    ),
+                    "ambiguous_anchors": list(ev.ambiguous_anchors),
+                }
+                for nid, ev in self.evaluations.items()
+            },
+        }
+        if self.error_code is not None:
+            payload["error_code"] = self.error_code
+        return payload
+
+
+@dataclass(frozen=True)
+class NodeWaitResult:
+    """``wait_for_node_state`` 的结构化等待结果（纯观察，不发 HID）。"""
+
+    ok: bool
+    status: Literal["satisfied", "timeout", "cancelled", "error"]
+    target_node: str
+    elapsed_ms: float
+    samples: int
+    detail: str
+    error_code: str | None = None
+    evaluation: NodeStateEvaluation | None = None
+    observed_node: str | None = None
+    detection: NodeDetectionResult | None = None
+    last_frame: CapturedFrame | None = None
+    diagnostics: Mapping[str, Any] = field(default_factory=dict)
+    may_have_taken_effect: bool = False
+
+    def to_public_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ok": self.ok,
+            "status": self.status,
+            "target_node": self.target_node,
+            "elapsed_ms": round(self.elapsed_ms, 2),
+            "samples": self.samples,
+            "detail": self.detail,
+            "may_have_taken_effect": self.may_have_taken_effect,
+        }
+        if self.error_code is not None:
+            payload["error_code"] = self.error_code
+        if self.observed_node is not None:
+            payload["observed_node"] = self.observed_node
+        if self.evaluation is not None:
+            payload["evaluation"] = self.evaluation.to_public_dict()
+        if self.diagnostics:
+            payload["diagnostics"] = dict(self.diagnostics)
+        frame_meta = _frame_meta_dict(self.last_frame)
+        if frame_meta is not None:
+            payload["frame_meta"] = frame_meta
+        return payload
+
+
+@dataclass
+class MapRunOutcome:
+    """``execute_map_run`` 的结构化执行结果（不携带原始图像/MCP ToolResult）。"""
+
+    ok: bool
+    status: Literal[
+        "completed", "blocked", "error", "timeout", "cancelled", "verify_failed"
+    ]
+    run_id: str
+    map_id: str
+    planned_edges: list[str]
+    completed_edges: int
+    total_edges: int
+    completed_steps: int
+    total_steps: int
+    elapsed_ms: float
+    start_node: str | None
+    final_node: str | None
+    edge_results: list[dict[str, Any]] = field(default_factory=list)
+    business_commands_sent: int = 0
+    may_have_taken_effect: bool = False
+    failed_edge_index: int | None = None
+    failed_edge_id: str | None = None
+    failed_step_index: int | None = None
+    failure_phase: str | None = None
+    failed_step_may_have_taken_effect: bool = False
+    error_code: str | None = None
+    message: str | None = None
+    release_all_attempted: bool = False
+    release_all_succeeded: bool | None = None
+    blocked_edges: list[str] = field(default_factory=list)
+    safe_prefix_edges: list[str] = field(default_factory=list)
+    diagnostics: dict[str, Any] = field(default_factory=dict)
+    last_frame: CapturedFrame | None = None
+
+    def to_public_dict(self) -> dict[str, Any]:
+        frame_meta = _frame_meta_dict(self.last_frame)
+        payload: dict[str, Any] = {
+            "ok": self.ok,
+            "status": self.status,
+            "run_id": self.run_id,
+            "map_id": self.map_id,
+            "planned_edges": list(self.planned_edges),
+            "completed_edges": self.completed_edges,
+            "total_edges": self.total_edges,
+            "completed_steps": self.completed_steps,
+            "total_steps": self.total_steps,
+            "elapsed_ms": round(self.elapsed_ms, 2),
+            "start_node": self.start_node,
+            "final_node": self.final_node,
+            "edge_results": list(self.edge_results),
+            "business_commands_sent": self.business_commands_sent,
+            "may_have_taken_effect": self.may_have_taken_effect,
+        }
+        if not self.ok:
+            payload["failed_edge_index"] = self.failed_edge_index
+            payload["failed_edge_id"] = self.failed_edge_id
+            payload["failed_step_index"] = self.failed_step_index
+            payload["failure_phase"] = self.failure_phase
+            payload["failed_step_may_have_taken_effect"] = (
+                self.failed_step_may_have_taken_effect
+            )
+            payload["error_code"] = self.error_code
+            payload["message"] = self.message
+            payload["release_all_attempted"] = self.release_all_attempted
+            payload["release_all_succeeded"] = self.release_all_succeeded
+            payload["blocked_edges"] = list(self.blocked_edges)
+            payload["safe_prefix_edges"] = list(self.safe_prefix_edges)
+            payload["diagnostics"] = dict(self.diagnostics)
+            payload["frame_meta"] = frame_meta
+        elif frame_meta is not None:
+            payload["frame_meta"] = frame_meta
+        return payload
+
+
+def evaluate_node_state(
+    frame_bgr: np.ndarray,
+    node: NodeSpec,
+    snapshot: MapSnapshot,
+) -> NodeStateEvaluation:
+    """在同一帧 BGR 图像上原子评估节点的 ``all_of`` 与 ``none_of`` 锚点条件。
+
+    - ``NodeAnchorRef`` 覆写字段优先于 ``AnchorSpec`` 默认值；
+    - ``all_of`` 全部为 ``found`` 才通过；
+    - ``none_of`` 全部为 ``not_found`` 才通过（``found``/``ambiguous`` 均保守判失败）；
+    - 快照中模板缺失或解码/校验错误直接抛 ``ControlMapError``/``ProtocolError``，绝不静默当成 ``not_found``。
+    """
+    if not isinstance(node, NodeSpec):
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG, f"node must be a NodeSpec, got {type(node).__name__}"
+        )
+    if not isinstance(snapshot, MapSnapshot):
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG,
+            f"snapshot must be a MapSnapshot, got {type(snapshot).__name__}",
+        )
+
+    anchor_results: dict[str, AnchorEvalResult] = {}
+    all_of_scores: list[float] = []
+    none_of_scores: list[float] = []
+    ambiguous_anchors: list[str] = []
+    all_of_passed = bool(node.all_of)
+    none_of_passed = True
+
+    def _eval_ref(ref: NodeAnchorRef, role: Literal["all_of", "none_of"]) -> AnchorEvalResult:
+        spec = _anchor_spec(snapshot, ref.anchor_id)
+        loaded = snapshot.load_template(ref.anchor_id)
+        effective_region = (
+            ref.search_region if ref.search_region is not None else spec.search_region
+        )
+        effective_threshold = (
+            ref.threshold if ref.threshold is not None else spec.threshold
+        )
+        effective_margin = (
+            ref.ambiguity_margin
+            if ref.ambiguity_margin is not None
+            else spec.ambiguity_margin
+        )
+        mres = match_template(
+            frame_bgr,
+            loaded.image_bgr,
+            search_region=effective_region,
+            threshold=effective_threshold,
+            ambiguity_margin=effective_margin,
+        )
+        if role == "all_of":
+            passed = mres.status == "found"
+        else:
+            passed = mres.status == "not_found"
+        return AnchorEvalResult(
+            anchor_id=ref.anchor_id,
+            role=role,
+            status=mres.status,
+            score=mres.score,
+            second_best_score=mres.second_best_score,
+            passed=passed,
+            match=mres,
+        )
+
+    for ref in node.all_of:
+        res = _eval_ref(ref, "all_of")
+        anchor_results[ref.anchor_id] = res
+        all_of_scores.append(res.score)
+        if res.status == "ambiguous":
+            ambiguous_anchors.append(ref.anchor_id)
+        if not res.passed:
+            all_of_passed = False
+
+    for ref in node.none_of:
+        res = _eval_ref(ref, "none_of")
+        anchor_results[ref.anchor_id] = res
+        none_of_scores.append(res.score)
+        if res.status == "ambiguous":
+            ambiguous_anchors.append(ref.anchor_id)
+        if not res.passed:
+            none_of_passed = False
+
+    return NodeStateEvaluation(
+        node_id=node.node_id,
+        matched=all_of_passed and none_of_passed,
+        all_of_passed=all_of_passed,
+        none_of_passed=none_of_passed,
+        anchor_results=anchor_results,
+        min_all_of_score=min(all_of_scores) if all_of_scores else None,
+        max_none_of_score=max(none_of_scores) if none_of_scores else None,
+        ambiguous_anchors=tuple(ambiguous_anchors),
+    )
+
+
+def detect_current_node(
+    frame_bgr: np.ndarray,
+    snapshot: MapSnapshot,
+) -> NodeDetectionResult:
+    """在同一帧上评估地图内全部节点，执行唯一性诊断。"""
+    if not isinstance(snapshot, MapSnapshot) or snapshot.control_map is None:
+        raise ControlMapError(
+            MapErrorCode.MAP_CORRUPTED,
+            "MapSnapshot is missing control_map metadata",
+        )
+    control_map = snapshot.control_map
+    evaluations: dict[str, NodeStateEvaluation] = {}
+    matched: list[str] = []
+    for node_id in sorted(control_map.nodes):
+        ev = evaluate_node_state(frame_bgr, control_map.nodes[node_id], snapshot)
+        evaluations[node_id] = ev
+        if ev.matched:
+            matched.append(node_id)
+
+    if len(matched) == 1:
+        return NodeDetectionResult(
+            status="matched",
+            node_id=matched[0],
+            matched_nodes=(matched[0],),
+            evaluations=evaluations,
+            error_code=None,
+        )
+    if len(matched) == 0:
+        return NodeDetectionResult(
+            status="unknown",
+            node_id=None,
+            matched_nodes=(),
+            evaluations=evaluations,
+            error_code=MapErrorCode.CURRENT_NODE_UNKNOWN.value,
+        )
+    return NodeDetectionResult(
+        status="ambiguous",
+        node_id=None,
+        matched_nodes=tuple(matched),
+        evaluations=evaluations,
+        error_code=MapErrorCode.CURRENT_NODE_AMBIGUOUS.value,
+    )
+
+
+def _anchor_scores_summary(ev: NodeStateEvaluation | None) -> dict[str, dict[str, Any]]:
+    if ev is None:
+        return {}
+    return {
+        aid: {
+            "role": res.role,
+            "status": res.status,
+            "score": round(res.score, 5),
+        }
+        for aid, res in ev.anchor_results.items()
+    }
+
+
+def wait_for_node_state(
+    capture: ScreenCapture,
+    snapshot: MapSnapshot,
+    target_node: NodeSpec,
+    *,
+    expected_resolution: tuple[int, int] | None = None,
+    max_frame_age_s: float = DEFAULT_MAX_FRAME_AGE_S,
+    baseline_seq: tuple[int, int] | None = None,
+    post_check: PostCheckSpec | None = None,
+    deadline_monotonic: float | None = None,
+    stop_event: threading.Event | None = None,
+    stop_generation: int | None = None,
+    stop_generation_getter: Callable[[], int] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> NodeWaitResult:
+    """轮询新采集帧等待目标节点条件满足（纯观察，绝不发送 HID）。"""
+    if not isinstance(snapshot, MapSnapshot):
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG, "snapshot must be a MapSnapshot"
+        )
+    if not isinstance(target_node, NodeSpec):
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG, "target_node must be a NodeSpec"
+        )
+    valid_max_age = _require_positive_finite_float(
+        max_frame_age_s, field="max_frame_age_s"
+    )
+    if expected_resolution is None:
+        resolved_res = (snapshot.source_width, snapshot.source_height)
+    else:
+        if (
+            not isinstance(expected_resolution, (tuple, list))
+            or len(expected_resolution) != 2
+            or not _is_strict_int(expected_resolution[0])
+            or not _is_strict_int(expected_resolution[1])
+            or expected_resolution[0] <= 0
+            or expected_resolution[1] <= 0
+        ):
+            raise ControlMapError(
+                MapErrorCode.INVALID_ARG,
+                f"expected_resolution must be (width, height) positive ints, got {expected_resolution!r}",
+            )
+        resolved_res = (expected_resolution[0], expected_resolution[1])
+
+    if baseline_seq is not None:
+        if (
+            not isinstance(baseline_seq, (tuple, list))
+            or len(baseline_seq) != 2
+            or not _is_strict_int(baseline_seq[0])
+            or not _is_strict_int(baseline_seq[1])
+        ):
+            raise ControlMapError(
+                MapErrorCode.INVALID_ARG,
+                f"baseline_seq must be (session_gen, grab_seq) ints, got {baseline_seq!r}",
+            )
+        effective_baseline: tuple[int, int] | None = (baseline_seq[0], baseline_seq[1])
+    else:
+        effective_baseline = None
+
+    if stop_generation is not None and not _is_strict_int(stop_generation):
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG,
+            f"stop_generation must be an int or None, got {stop_generation!r}",
+        )
+
+    effective_post_check = post_check if post_check is not None else PostCheckSpec()
+    expected_stop_gen = (
+        stop_generation
+        if stop_generation is not None
+        else (stop_generation_getter() if stop_generation_getter is not None else None)
+    )
+
+    t_start = clock()
+    local_deadline = t_start + (effective_post_check.timeout_ms / 1000.0)
+    effective_deadline = (
+        min(local_deadline, deadline_monotonic)
+        if deadline_monotonic is not None
+        else local_deadline
+    )
+
+    if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+        return NodeWaitResult(
+            ok=False,
+            status="cancelled",
+            target_node=target_node.node_id,
+            elapsed_ms=(clock() - t_start) * 1000.0,
+            samples=0,
+            detail="Node state wait cancelled before start",
+            error_code="CANCELLED",
+            may_have_taken_effect=False,
+        )
+
+    last_frame: CapturedFrame | None = None
+    if effective_baseline is None:
+        try:
+            base_frame = capture.get_latest_frame_meta()
+            base_bgr = frame_to_bgr_array(base_frame.frame)
+        except Exception as exc:
+            return NodeWaitResult(
+                ok=False,
+                status="error",
+                target_node=target_node.node_id,
+                elapsed_ms=(clock() - t_start) * 1000.0,
+                samples=0,
+                detail=f"Failed to capture baseline frame: {exc}",
+                error_code="CAPTURE_ERROR",
+                may_have_taken_effect=False,
+            )
+        last_frame = base_frame
+        base_res = (int(base_bgr.shape[1]), int(base_bgr.shape[0]))
+        if base_res != resolved_res:
+            return NodeWaitResult(
+                ok=False,
+                status="error",
+                target_node=target_node.node_id,
+                elapsed_ms=(clock() - t_start) * 1000.0,
+                samples=0,
+                detail=(
+                    f"Frame resolution changed to {base_res[0]}x{base_res[1]} "
+                    f"(expected {resolved_res[0]}x{resolved_res[1]})"
+                ),
+                error_code=MapErrorCode.RESOLUTION_CHANGED.value,
+                last_frame=base_frame,
+                diagnostics={
+                    "expected_resolution": list(resolved_res),
+                    "actual_resolution": list(base_res),
+                },
+                may_have_taken_effect=False,
+            )
+        effective_baseline = (base_frame.session_gen, base_frame.grab_seq)
+
+    if effective_post_check.settle_delay_ms > 0:
+        settle_s = min(
+            effective_post_check.settle_delay_ms / 1000.0,
+            max(0.0, effective_deadline - clock()),
+        )
+        interrupted = _sleep_interruptibly(settle_s, stop_event, sleep_fn)
+        if interrupted or _is_stop_triggered(
+            stop_event, expected_stop_gen, stop_generation_getter
+        ):
+            return NodeWaitResult(
+                ok=False,
+                status="cancelled",
+                target_node=target_node.node_id,
+                elapsed_ms=(clock() - t_start) * 1000.0,
+                samples=0,
+                detail="Node state wait cancelled during settle delay",
+                error_code="CANCELLED",
+                last_frame=last_frame,
+                may_have_taken_effect=False,
+            )
+
+    last_evaluated_seq: tuple[int, int] | None = None
+    last_fresh_frame: CapturedFrame | None = None
+    last_fresh_bgr: np.ndarray | None = None
+    last_eval: NodeStateEvaluation | None = None
+    samples = 0
+    poll_attempts = 0
+    saw_stale_frame = False
+    last_stale_age_s: float | None = None
+
+    while True:
+        if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+            return NodeWaitResult(
+                ok=False,
+                status="cancelled",
+                target_node=target_node.node_id,
+                elapsed_ms=(clock() - t_start) * 1000.0,
+                samples=samples,
+                detail="Node state wait cancelled",
+                error_code="CANCELLED",
+                evaluation=last_eval,
+                last_frame=last_frame,
+                may_have_taken_effect=False,
+            )
+
+        now = clock()
+        if now >= effective_deadline and poll_attempts > 0:
+            break
+        poll_attempts += 1
+
+        try:
+            current = capture.get_latest_frame_meta()
+            current_bgr = frame_to_bgr_array(current.frame)
+        except Exception as exc:
+            return NodeWaitResult(
+                ok=False,
+                status="error",
+                target_node=target_node.node_id,
+                elapsed_ms=(clock() - t_start) * 1000.0,
+                samples=samples,
+                detail=f"Capture error while waiting for node {target_node.node_id!r}: {exc}",
+                error_code="CAPTURE_ERROR",
+                evaluation=last_eval,
+                last_frame=last_frame,
+                may_have_taken_effect=False,
+            )
+
+        last_frame = current
+        actual_res = (int(current_bgr.shape[1]), int(current_bgr.shape[0]))
+        if actual_res != resolved_res:
+            return NodeWaitResult(
+                ok=False,
+                status="error",
+                target_node=target_node.node_id,
+                elapsed_ms=(clock() - t_start) * 1000.0,
+                samples=samples,
+                detail=(
+                    f"Frame resolution changed to {actual_res[0]}x{actual_res[1]} "
+                    f"while waiting for node {target_node.node_id!r} "
+                    f"(expected {resolved_res[0]}x{resolved_res[1]})"
+                ),
+                error_code=MapErrorCode.RESOLUTION_CHANGED.value,
+                evaluation=last_eval,
+                last_frame=current,
+                diagnostics={
+                    "expected_resolution": list(resolved_res),
+                    "actual_resolution": list(actual_res),
+                },
+                may_have_taken_effect=False,
+            )
+
+        seq_token = (current.session_gen, current.grab_seq)
+        frame_age = clock() - current.captured_monotonic
+        if frame_age > valid_max_age:
+            saw_stale_frame = True
+            last_stale_age_s = frame_age
+        elif seq_token > effective_baseline and seq_token != last_evaluated_seq:
+            last_evaluated_seq = seq_token
+            samples += 1
+            last_fresh_frame = current
+            last_fresh_bgr = current_bgr
+            try:
+                ev = evaluate_node_state(current_bgr, target_node, snapshot)
+            except ControlMapError as exc:
+                return NodeWaitResult(
+                    ok=False,
+                    status="error",
+                    target_node=target_node.node_id,
+                    elapsed_ms=(clock() - t_start) * 1000.0,
+                    samples=samples,
+                    detail=exc.message,
+                    error_code=exc.code,
+                    last_frame=current,
+                    may_have_taken_effect=False,
+                )
+            except ProtocolError as exc:
+                return NodeWaitResult(
+                    ok=False,
+                    status="error",
+                    target_node=target_node.node_id,
+                    elapsed_ms=(clock() - t_start) * 1000.0,
+                    samples=samples,
+                    detail=exc.message,
+                    error_code=exc.code.value,
+                    last_frame=current,
+                    may_have_taken_effect=False,
+                )
+            last_eval = ev
+            if ev.matched:
+                return NodeWaitResult(
+                    ok=True,
+                    status="satisfied",
+                    target_node=target_node.node_id,
+                    elapsed_ms=(clock() - t_start) * 1000.0,
+                    samples=samples,
+                    detail=f"Reached target node {target_node.node_id!r}",
+                    evaluation=ev,
+                    last_frame=current,
+                    may_have_taken_effect=False,
+                )
+
+        remaining_s = effective_deadline - clock()
+        if remaining_s <= 0.0:
+            break
+        sleep_dt = min(effective_post_check.poll_ms / 1000.0, remaining_s)
+        interrupted = _sleep_interruptibly(sleep_dt, stop_event, sleep_fn)
+        if interrupted or _is_stop_triggered(
+            stop_event, expected_stop_gen, stop_generation_getter
+        ):
+            return NodeWaitResult(
+                ok=False,
+                status="cancelled",
+                target_node=target_node.node_id,
+                elapsed_ms=(clock() - t_start) * 1000.0,
+                samples=samples,
+                detail="Node state wait cancelled during polling",
+                error_code="CANCELLED",
+                evaluation=last_eval,
+                last_frame=last_frame,
+                may_have_taken_effect=False,
+            )
+
+    elapsed_ms = (clock() - t_start) * 1000.0
+
+    # 截止时间到达：若从未获得任何新鲜的新帧且看到超龄帧，报 STALE_MATCH_FRAME
+    if last_fresh_frame is None or last_fresh_bgr is None:
+        if saw_stale_frame or (
+            last_frame is not None
+            and (clock() - last_frame.captured_monotonic) > valid_max_age
+        ):
+            age_report = (
+                last_stale_age_s
+                if last_stale_age_s is not None
+                else (
+                    clock() - last_frame.captured_monotonic
+                    if last_frame is not None
+                    else valid_max_age
+                )
+            )
+            return NodeWaitResult(
+                ok=False,
+                status="error",
+                target_node=target_node.node_id,
+                elapsed_ms=elapsed_ms,
+                samples=samples,
+                detail=(
+                    f"All polled frames exceeded max_frame_age_s={valid_max_age:.3f}s "
+                    f"(last age={age_report:.3f}s) while waiting for {target_node.node_id!r}"
+                ),
+                error_code=MapErrorCode.STALE_MATCH_FRAME.value,
+                last_frame=last_frame,
+                diagnostics={
+                    "expected_node": target_node.node_id,
+                    "frame_age_s": round(age_report, 4),
+                    "max_frame_age_s": valid_max_age,
+                },
+                may_have_taken_effect=False,
+            )
+        return NodeWaitResult(
+            ok=False,
+            status="timeout",
+            target_node=target_node.node_id,
+            elapsed_ms=elapsed_ms,
+            samples=samples,
+            detail=(
+                f"Timed out after {elapsed_ms:.1f}ms waiting for node "
+                f"{target_node.node_id!r}; no fresh frame newer than baseline "
+                f"{effective_baseline} arrived"
+            ),
+            error_code=MapErrorCode.NODE_TRANSITION_FAILED.value,
+            last_frame=last_frame,
+            diagnostics={
+                "expected_node": target_node.node_id,
+                "observed_node": None,
+                "baseline_seq": list(effective_baseline),
+            },
+            may_have_taken_effect=False,
+        )
+
+    # 用最后可用新鲜帧做一次全节点诊断
+    detection: NodeDetectionResult | None = None
+    if snapshot.control_map is not None:
+        try:
+            detection = detect_current_node(last_fresh_bgr, snapshot)
+        except (ControlMapError, ProtocolError) as exc:
+            err_code = (
+                exc.code
+                if isinstance(exc, ControlMapError)
+                else exc.code.value
+            )
+            return NodeWaitResult(
+                ok=False,
+                status="error",
+                target_node=target_node.node_id,
+                elapsed_ms=elapsed_ms,
+                samples=samples,
+                detail=exc.message,
+                error_code=err_code,
+                evaluation=last_eval,
+                last_frame=last_fresh_frame,
+                may_have_taken_effect=False,
+            )
+
+    diagnostics: dict[str, Any] = {
+        "expected_node": target_node.node_id,
+        "observed_node": None,
+        "target_anchor_scores": _anchor_scores_summary(last_eval),
+    }
+    if detection is not None:
+        diagnostics["matched_nodes"] = list(detection.matched_nodes)
+        diagnostics["node_scores"] = detection.to_public_dict()["node_scores"]
+
+    if (
+        detection is not None
+        and detection.status == "matched"
+        and detection.node_id is not None
+        and detection.node_id != target_node.node_id
+    ):
+        diagnostics["observed_node"] = detection.node_id
+        return NodeWaitResult(
+            ok=False,
+            status="timeout",
+            target_node=target_node.node_id,
+            elapsed_ms=elapsed_ms,
+            samples=samples,
+            detail=(
+                f"Did not reach target node {target_node.node_id!r} within "
+                f"{elapsed_ms:.1f}ms; frame uniquely matches node {detection.node_id!r}"
+            ),
+            error_code=MapErrorCode.WRONG_NODE_REACHED.value,
+            evaluation=last_eval,
+            observed_node=detection.node_id,
+            detection=detection,
+            last_frame=last_fresh_frame,
+            diagnostics=diagnostics,
+            may_have_taken_effect=False,
+        )
+
+    return NodeWaitResult(
+        ok=False,
+        status="timeout",
+        target_node=target_node.node_id,
+        elapsed_ms=elapsed_ms,
+        samples=samples,
+        detail=(
+            f"Timed out after {elapsed_ms:.1f}ms waiting for target node "
+            f"{target_node.node_id!r}"
+        ),
+        error_code=MapErrorCode.NODE_TRANSITION_FAILED.value,
+        evaluation=last_eval,
+        observed_node=None,
+        detection=detection,
+        last_frame=last_fresh_frame,
+        diagnostics=diagnostics,
+        may_have_taken_effect=False,
+    )
+
+
+class _GuardedCapture(ScreenCapture):
+    """在 ``execute_sequence`` 内部抓帧检查点实施分辨率与急停代次守卫。"""
+
+    def __init__(
+        self,
+        inner: ScreenCapture,
+        *,
+        expected_resolution: tuple[int, int],
+        stop_event: threading.Event | None,
+        expected_stop_generation: int | None,
+        stop_generation_getter: Callable[[], int] | None,
+    ) -> None:
+        self._inner = inner
+        self._expected_resolution = expected_resolution
+        self._stop_event = stop_event
+        self._expected_stop_generation = expected_stop_generation
+        self._stop_generation_getter = stop_generation_getter
+        self.abort_reason: str | None = None
+        self.abort_message: str | None = None
+        self.abort_frame: CapturedFrame | None = None
+        self.abort_diagnostics: dict[str, Any] = {}
+        self.last_valid_frame: CapturedFrame | None = None
+
+    def clear_abort(self) -> None:
+        self.abort_reason = None
+        self.abort_message = None
+        self.abort_frame = None
+        self.abort_diagnostics = {}
+
+    def start(self) -> None:
+        self._inner.start()
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def status(self) -> CaptureStatus:
+        return self._inner.status()
+
+    def get_latest_frame(self) -> Any:
+        return self.get_latest_frame_meta().frame
+
+    def get_latest_frame_meta(self) -> CapturedFrame:
+        if _is_stop_triggered(
+            self._stop_event,
+            self._expected_stop_generation,
+            self._stop_generation_getter,
+        ):
+            self.abort_reason = "CANCELLED"
+            self.abort_message = "Map run cancelled during capture check"
+            raise RuntimeError(self.abort_message)
+        frame = self._inner.get_latest_frame_meta()
+        bgr = frame_to_bgr_array(frame.frame)
+        actual_res = (int(bgr.shape[1]), int(bgr.shape[0]))
+        if actual_res != self._expected_resolution:
+            self.abort_reason = MapErrorCode.RESOLUTION_CHANGED.value
+            self.abort_message = (
+                f"Capture resolution changed to {actual_res[0]}x{actual_res[1]} "
+                f"(expected {self._expected_resolution[0]}x{self._expected_resolution[1]})"
+            )
+            self.abort_frame = frame
+            self.abort_diagnostics = {
+                "expected_resolution": list(self._expected_resolution),
+                "actual_resolution": list(actual_res),
+            }
+            raise VisionResolutionError(self.abort_message)
+        self.last_valid_frame = frame
+        return frame
+
+
+class _GuardedHidTransport(HidTransport):
+    """在每次业务 ``send_command`` 前做取消/代次/分辨率守卫并精确统计业务命令数。
+
+    不拦截或改变 ``status()`` 与 ``release_all_best_effort()``；``ping`` / ``release_all``
+    与写前拒绝不计入 ``business_commands_sent``。
+    """
+
+    def __init__(
+        self,
+        inner: HidTransport,
+        *,
+        capture: ScreenCapture,
+        expected_resolution: tuple[int, int],
+        deadline_monotonic: float,
+        stop_event: threading.Event | None,
+        expected_stop_generation: int | None,
+        stop_generation_getter: Callable[[], int] | None,
+        clock: Callable[[], float],
+    ) -> None:
+        self._inner = inner
+        self._capture = capture
+        self._expected_resolution = expected_resolution
+        self._deadline_monotonic = deadline_monotonic
+        self._stop_event = stop_event
+        self._expected_stop_generation = expected_stop_generation
+        self._stop_generation_getter = stop_generation_getter
+        self._clock = clock
+        self.business_commands_sent = 0
+        self.transport_may_have_taken_effect = False
+        self.last_post_cmd_frame: CapturedFrame | None = None
+        self.abort_reason: str | None = None
+        self.abort_message: str | None = None
+        self.abort_frame: CapturedFrame | None = None
+        self.abort_diagnostics: dict[str, Any] = {}
+
+    def clear_edge_state(self) -> None:
+        self.last_post_cmd_frame = None
+        self.abort_reason = None
+        self.abort_message = None
+        self.abort_frame = None
+        self.abort_diagnostics = {}
+
+    def connect(self) -> None:
+        self._inner.connect()
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def status(self) -> TransportStatus:
+        return self._inner.status()
+
+    def release_all_best_effort(self) -> TransportResponse | None:
+        return self._inner.release_all_best_effort()
+
+    def send_command(
+        self,
+        cmd: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> TransportResponse:
+        if cmd in _NON_BUSINESS_COMMANDS:
+            return self._inner.send_command(cmd, params, timeout_s=timeout_s)
+
+        if _is_stop_triggered(
+            self._stop_event,
+            self._expected_stop_generation,
+            self._stop_generation_getter,
+        ):
+            self.abort_reason = "CANCELLED"
+            self.abort_message = "Map run cancelled before dispatching HID command"
+            raise TransportError(
+                ErrorCode.INVALID_ARG,
+                self.abort_message,
+                may_have_taken_effect=False,
+            )
+
+        if self._deadline_monotonic - self._clock() <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S:
+            self.abort_reason = "SEQUENCE_TIMEOUT"
+            self.abort_message = "Map run deadline reached before dispatching HID command"
+            raise TransportError(
+                ErrorCode.INVALID_ARG,
+                self.abort_message,
+                may_have_taken_effect=False,
+            )
+
+        try:
+            probe = self._capture.get_latest_frame_meta()
+            bgr = frame_to_bgr_array(probe.frame)
+        except Exception as exc:
+            self.abort_reason = "CAPTURE_ERROR"
+            self.abort_message = (
+                f"Failed to probe capture resolution before HID dispatch: {exc}"
+            )
+            raise TransportError(
+                ErrorCode.INVALID_ARG,
+                self.abort_message,
+                may_have_taken_effect=False,
+            ) from exc
+
+        actual_res = (int(bgr.shape[1]), int(bgr.shape[0]))
+        if actual_res != self._expected_resolution:
+            self.abort_reason = MapErrorCode.RESOLUTION_CHANGED.value
+            self.abort_message = (
+                f"Capture resolution changed to {actual_res[0]}x{actual_res[1]} "
+                f"before HID dispatch (expected "
+                f"{self._expected_resolution[0]}x{self._expected_resolution[1]})"
+            )
+            self.abort_frame = probe
+            self.abort_diagnostics = {
+                "expected_resolution": list(self._expected_resolution),
+                "actual_resolution": list(actual_res),
+            }
+            raise TransportError(
+                ErrorCode.INVALID_ARG,
+                self.abort_message,
+                may_have_taken_effect=False,
+            )
+
+        try:
+            resp = self._inner.send_command(cmd, params, timeout_s=timeout_s)
+        except TransportError as exc:
+            if exc.may_have_taken_effect or exc.code in {
+                ErrorCode.SERIAL_TIMEOUT,
+                ErrorCode.USB_NOT_MOUNTED,
+            }:
+                self.business_commands_sent += 1
+                self.transport_may_have_taken_effect = True
+            raise
+
+        if resp.ok:
+            self.business_commands_sent += 1
+            try:
+                post_frame = self._capture.get_latest_frame_meta()
+            except Exception:
+                post_frame = None
+            if post_frame is not None:
+                self.last_post_cmd_frame = post_frame
+        elif resp.err == ErrorCode.USB_NOT_MOUNTED:
+            self.business_commands_sent += 1
+            self.transport_may_have_taken_effect = True
+        return resp
+
+
+def execute_map_run(
+    snapshot: MapSnapshot,
+    edges: Sequence[str],
+    *,
+    params: Mapping[str, str] | None = None,
+    allow_irreversible: bool = False,
+    confirm_irreversible_edges: list[str] | None = None,
+    confirm_map_revision: str | None = None,
+    max_duration_s: float | None = None,
+    max_frame_age_s: float = DEFAULT_MAX_FRAME_AGE_S,
+    max_edges: int = DEFAULT_MAX_MAP_EDGES,
+    max_steps: int = DEFAULT_MAX_SEQUENCE_STEPS,
+    max_hid_cmds: int = HARD_MAX_HID_COMMANDS,
+    max_total_chars: int = HARD_MAX_TOTAL_CHARS,
+    command_timeout_s: float = DEFAULT_COMMAND_TIMEOUT_S,
+    max_sequence_duration_s: float = DEFAULT_MAX_SEQUENCE_DURATION_S,
+    capture: ScreenCapture,
+    transport: HidTransport,
+    stop_event: threading.Event | None = None,
+    stop_generation: int | None = None,
+    stop_generation_getter: Callable[[], int] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] | None = None,
+    release_all_fn: Callable[[], bool] | None = None,
+    started_monotonic: float | None = None,
+) -> MapRunOutcome:
+    """在已持有 ``hid_exec_lock`` 的前提下按显式边序列执行控制地图路径。
+
+    不获取 ``hid_exec_lock``，不注册 ``active_cancel_event``；所有静态预检、
+    不可逆门禁、入口帧分辨率/新鲜度与起点唯一性校验均在 0 HID 前完成。
+    """
+    t_queued = started_monotonic if started_monotonic is not None else clock()
+    run_id = uuid.uuid4().hex[:12]
+
+    # 1. 快照完整性与参数类型预校验（全部在任何业务 HID 前）
+    if (
+        not isinstance(snapshot, MapSnapshot)
+        or snapshot.control_map is None
+        or not snapshot.revision
+        or snapshot.revision != snapshot.control_map.revision
+    ):
+        raise ControlMapError(
+            MapErrorCode.MAP_CORRUPTED,
+            "MapSnapshot must include a consistent control_map and revision",
+        )
+    control_map = snapshot.control_map
+
+    if not _is_strict_bool(allow_irreversible):
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG,
+            f"allow_irreversible must be a strict bool, got {allow_irreversible!r}",
+        )
+    if confirm_irreversible_edges is not None:
+        if not isinstance(confirm_irreversible_edges, list) or not all(
+            isinstance(item, str) and bool(item)
+            for item in confirm_irreversible_edges
+        ):
+            raise ControlMapError(
+                MapErrorCode.INVALID_ARG,
+                "confirm_irreversible_edges must be a list of non-empty edge IDs or None",
+            )
+    if confirm_map_revision is not None and not isinstance(confirm_map_revision, str):
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG,
+            f"confirm_map_revision must be a string or None, got {confirm_map_revision!r}",
+        )
+    if params is not None and not isinstance(params, Mapping):
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG,
+            f"params must be a mapping or None, got {type(params).__name__}",
+        )
+    valid_max_frame_age = _require_positive_finite_float(
+        max_frame_age_s, field="max_frame_age_s"
+    )
+    valid_cmd_timeout = _require_positive_finite_float(
+        command_timeout_s, field="command_timeout_s"
+    )
+    valid_max_seq_duration = _require_positive_finite_float(
+        max_sequence_duration_s, field="max_sequence_duration_s"
+    )
+    if max_duration_s is not None:
+        valid_req_duration = _require_positive_finite_float(
+            max_duration_s, field="max_duration_s"
+        )
+        effective_max_duration = min(valid_req_duration, valid_max_seq_duration)
+    else:
+        effective_max_duration = valid_max_seq_duration
+
+    for budget_name, budget_val in (
+        ("max_edges", max_edges),
+        ("max_steps", max_steps),
+        ("max_hid_cmds", max_hid_cmds),
+        ("max_total_chars", max_total_chars),
+    ):
+        if not _is_strict_int(budget_val) or budget_val < 1:
+            raise ControlMapError(
+                MapErrorCode.INVALID_ARG,
+                f"{budget_name} must be a positive integer, got {budget_val!r}",
+            )
+
+    if stop_generation is not None and not _is_strict_int(stop_generation):
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG,
+            f"stop_generation must be an int or None, got {stop_generation!r}",
+        )
+    expected_stop_gen = (
+        stop_generation
+        if stop_generation is not None
+        else (stop_generation_getter() if stop_generation_getter is not None else None)
+    )
+
+    if not isinstance(edges, (list, tuple)) or not edges:
+        raise ControlMapError(
+            MapErrorCode.INVALID_ARG,
+            "edges must be a non-empty list of edge IDs",
+        )
+    edge_ids: list[str] = []
+    edge_specs: list[EdgeSpec] = []
+    for raw_eid in edges:
+        eid = validate_edge_id(raw_eid)
+        spec = control_map.edges.get(eid)
+        if spec is None:
+            raise ControlMapError(
+                MapErrorCode.INVALID_ARG,
+                f"Unknown edge_id {eid!r} in map {control_map.map_id!r}",
+            )
+        edge_ids.append(eid)
+        edge_specs.append(spec)
+
+    # 2. 路径编译（连通性、参数槽、逐边白名单与跨边预算，0 HID）
+    compiled_edges = compile_path(
+        edge_specs,
+        snapshot,
+        params=params,
+        max_edges=max_edges,
+        max_steps=max_steps,
+        max_hid_cmds=max_hid_cmds,
+        max_total_chars=max_total_chars,
+    )
+
+    planned_edges = [ce.edge.edge_id for ce in compiled_edges]
+    total_edges = len(compiled_edges)
+    total_steps = sum(ce.step_count for ce in compiled_edges)
+    start_node = compiled_edges[0].edge.from_node
+    expected_resolution = (snapshot.source_width, snapshot.source_height)
+    deadline = t_queued + effective_max_duration
+
+    completed_edges = 0
+    completed_steps = 0
+    final_node: str | None = None
+    edge_results: list[dict[str, Any]] = []
+    last_frame: CapturedFrame | None = None
+
+    guarded_capture = _GuardedCapture(
+        capture,
+        expected_resolution=expected_resolution,
+        stop_event=stop_event,
+        expected_stop_generation=expected_stop_gen,
+        stop_generation_getter=stop_generation_getter,
+    )
+    guarded_transport = _GuardedHidTransport(
+        transport,
+        capture=capture,
+        expected_resolution=expected_resolution,
+        deadline_monotonic=deadline,
+        stop_event=stop_event,
+        expected_stop_generation=expected_stop_gen,
+        stop_generation_getter=stop_generation_getter,
+        clock=clock,
+    )
+
+    def _make_failure(
+        *,
+        status: Literal["blocked", "error", "timeout", "cancelled", "verify_failed"],
+        error_code: str,
+        message: str,
+        failure_phase: str,
+        failed_edge_index: int | None = None,
+        failed_edge_id: str | None = None,
+        failed_step_index: int | None = None,
+        failed_step_may_have_taken_effect: bool = False,
+        extra_may_have_taken_effect: bool = False,
+        release_all_attempted: bool = False,
+        release_all_succeeded: bool | None = None,
+        blocked_edges: Sequence[str] = (),
+        safe_prefix_edges: Sequence[str] = (),
+        diagnostics: Mapping[str, Any] | None = None,
+        frame: CapturedFrame | None = None,
+    ) -> MapRunOutcome:
+        if failure_phase in {"precheck", "gate", "start_node_check"} and (
+            guarded_transport.business_commands_sent == 0
+            and not guarded_transport.transport_may_have_taken_effect
+        ):
+            may_effect = False
+        else:
+            may_effect = bool(
+                guarded_transport.business_commands_sent > 0
+                or guarded_transport.transport_may_have_taken_effect
+                or failed_step_may_have_taken_effect
+                or extra_may_have_taken_effect
+            )
+        return MapRunOutcome(
+            ok=False,
+            status=status,
+            run_id=run_id,
+            map_id=control_map.map_id,
+            planned_edges=planned_edges,
+            completed_edges=completed_edges,
+            total_edges=total_edges,
+            completed_steps=completed_steps,
+            total_steps=total_steps,
+            elapsed_ms=(clock() - t_queued) * 1000.0,
+            start_node=start_node,
+            final_node=final_node,
+            edge_results=edge_results,
+            business_commands_sent=guarded_transport.business_commands_sent,
+            may_have_taken_effect=may_effect,
+            failed_edge_index=failed_edge_index,
+            failed_edge_id=failed_edge_id,
+            failed_step_index=failed_step_index,
+            failure_phase=failure_phase,
+            failed_step_may_have_taken_effect=failed_step_may_have_taken_effect,
+            error_code=error_code,
+            message=message,
+            release_all_attempted=release_all_attempted,
+            release_all_succeeded=release_all_succeeded,
+            blocked_edges=list(blocked_edges),
+            safe_prefix_edges=list(safe_prefix_edges),
+            diagnostics=dict(diagnostics) if diagnostics else {},
+            last_frame=frame if frame is not None else last_frame,
+        )
+
+    # 3. 静态不可逆门禁与 revision 绑定校验（0 HID）
+    irrev_indices = [
+        idx
+        for idx, ce in enumerate(compiled_edges)
+        if _is_edge_irreversible(ce.edge, control_map)
+    ]
+    if irrev_indices:
+        blocked = [compiled_edges[idx].edge.edge_id for idx in irrev_indices]
+        safe_prefix = [ce.edge.edge_id for ce in compiled_edges[: irrev_indices[0]]]
+        if len(irrev_indices) > 1 or irrev_indices[0] != total_edges - 1:
+            return _make_failure(
+                status="blocked",
+                error_code=MapErrorCode.IRREVERSIBLE_NOT_TERMINAL.value,
+                message=(
+                    "At most one irreversible edge is allowed and it must be the "
+                    f"final edge of the path (blocked={blocked})"
+                ),
+                failure_phase="gate",
+                blocked_edges=blocked,
+                safe_prefix_edges=safe_prefix,
+                diagnostics={
+                    "irreversible_indices": irrev_indices,
+                    "blocked_edges": blocked,
+                    "safe_prefix_edges": safe_prefix,
+                },
+            )
+
+        irrev_edge = compiled_edges[-1].edge
+        if (
+            len(irrev_edge.steps) != 1
+            or irrev_edge.steps[0].get("action") != "locate_and_click"
+            or bool(irrev_edge.params)
+        ):
+            raise ControlMapError(
+                MapErrorCode.INVALID_ARG,
+                f"Irreversible edge {irrev_edge.edge_id!r} must have exactly one "
+                "'locate_and_click' step and no text params",
+            )
+
+        if allow_irreversible is not True:
+            return _make_failure(
+                status="blocked",
+                error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                message=(
+                    f"Irreversible edge {irrev_edge.edge_id!r} requires "
+                    "allow_irreversible=True, exact confirm_irreversible_edges, "
+                    "and confirm_map_revision"
+                ),
+                failure_phase="gate",
+                blocked_edges=blocked,
+                safe_prefix_edges=safe_prefix,
+                diagnostics={"reason": "allow_irreversible_false"},
+            )
+        if confirm_irreversible_edges != [irrev_edge.edge_id]:
+            return _make_failure(
+                status="blocked",
+                error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                message=(
+                    f"confirm_irreversible_edges must equal [{irrev_edge.edge_id!r}], "
+                    f"got {confirm_irreversible_edges!r}"
+                ),
+                failure_phase="gate",
+                blocked_edges=blocked,
+                safe_prefix_edges=safe_prefix,
+                diagnostics={
+                    "reason": "confirm_irreversible_edges_mismatch",
+                    "expected_confirm_edges": [irrev_edge.edge_id],
+                    "provided_confirm_edges": confirm_irreversible_edges,
+                },
+            )
+        if confirm_map_revision is None:
+            return _make_failure(
+                status="blocked",
+                error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                message=(
+                    f"Irreversible edge {irrev_edge.edge_id!r} requires "
+                    "confirm_map_revision matching the loaded snapshot revision"
+                ),
+                failure_phase="gate",
+                blocked_edges=blocked,
+                safe_prefix_edges=safe_prefix,
+                diagnostics={"reason": "confirm_map_revision_missing"},
+            )
+        if confirm_map_revision != snapshot.revision:
+            return _make_failure(
+                status="blocked",
+                error_code=MapErrorCode.MAP_REVISION_MISMATCH.value,
+                message=(
+                    f"confirm_map_revision {confirm_map_revision!r} does not match "
+                    f"loaded snapshot revision {snapshot.revision!r}"
+                ),
+                failure_phase="gate",
+                blocked_edges=blocked,
+                safe_prefix_edges=safe_prefix,
+                diagnostics={
+                    "expected_revision": snapshot.revision,
+                    "provided_revision": confirm_map_revision,
+                },
+            )
+    elif confirm_map_revision is not None and confirm_map_revision != snapshot.revision:
+        return _make_failure(
+            status="blocked",
+            error_code=MapErrorCode.MAP_REVISION_MISMATCH.value,
+            message=(
+                f"confirm_map_revision {confirm_map_revision!r} does not match "
+                f"loaded snapshot revision {snapshot.revision!r}"
+            ),
+            failure_phase="gate",
+            diagnostics={
+                "expected_revision": snapshot.revision,
+                "provided_revision": confirm_map_revision,
+            },
+        )
+
+    # 4. 入口取消/截止时间检查（0 HID）
+    if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+        return _make_failure(
+            status="cancelled",
+            error_code="CANCELLED",
+            message="Map run cancelled before start",
+            failure_phase="precheck",
+        )
+    if deadline - clock() <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S:
+        return _make_failure(
+            status="timeout",
+            error_code="SEQUENCE_TIMEOUT",
+            message=f"Map run exceeded time budget ({effective_max_duration:.2f}s) before start",
+            failure_phase="precheck",
+        )
+
+    # 5. 入口新鲜帧与分辨率/起点唯一性校验（0 HID）
+    try:
+        entry_frame = capture.get_latest_frame_meta()
+        entry_bgr = frame_to_bgr_array(entry_frame.frame)
+    except Exception as exc:
+        return _make_failure(
+            status="error",
+            error_code="CAPTURE_ERROR",
+            message=f"Failed to capture entry frame: {exc}",
+            failure_phase="start_node_check",
+        )
+    last_frame = entry_frame
+
+    entry_res = (int(entry_bgr.shape[1]), int(entry_bgr.shape[0]))
+    if entry_res != expected_resolution:
+        return _make_failure(
+            status="error",
+            error_code=MapErrorCode.RESOLUTION_MISMATCH.value,
+            message=(
+                f"Entry frame resolution {entry_res[0]}x{entry_res[1]} does not match "
+                f"map resolution {expected_resolution[0]}x{expected_resolution[1]}"
+            ),
+            failure_phase="start_node_check",
+            diagnostics={
+                "expected_resolution": list(expected_resolution),
+                "actual_resolution": list(entry_res),
+            },
+            frame=entry_frame,
+        )
+
+    entry_age = clock() - entry_frame.captured_monotonic
+    if entry_age > valid_max_frame_age:
+        return _make_failure(
+            status="error",
+            error_code=MapErrorCode.STALE_MATCH_FRAME.value,
+            message=(
+                f"Entry frame age {entry_age:.3f}s exceeds limit "
+                f"{valid_max_frame_age:.3f}s"
+            ),
+            failure_phase="start_node_check",
+            diagnostics={
+                "frame_age_s": round(entry_age, 4),
+                "max_frame_age_s": valid_max_frame_age,
+            },
+            frame=entry_frame,
+        )
+
+    entry_detection = detect_current_node(entry_bgr, snapshot)
+    start_eval = entry_detection.evaluations[start_node]
+    if not start_eval.matched:
+        return _make_failure(
+            status="verify_failed",
+            error_code=MapErrorCode.START_NODE_MISMATCH.value,
+            message=(
+                f"Current screen does not match start node {start_node!r} "
+                f"(matched_nodes={list(entry_detection.matched_nodes)})"
+            ),
+            failure_phase="start_node_check",
+            diagnostics={
+                "expected_node": start_node,
+                "observed_node": entry_detection.node_id,
+                "matched_nodes": list(entry_detection.matched_nodes),
+                "target_anchor_scores": _anchor_scores_summary(start_eval),
+                "node_scores": entry_detection.to_public_dict()["node_scores"],
+            },
+            frame=entry_frame,
+        )
+    if entry_detection.status != "matched" or entry_detection.node_id != start_node:
+        return _make_failure(
+            status="verify_failed",
+            error_code=MapErrorCode.CURRENT_NODE_AMBIGUOUS.value,
+            message=(
+                f"Start node {start_node!r} matched alongside other node(s): "
+                f"{list(entry_detection.matched_nodes)}"
+            ),
+            failure_phase="start_node_check",
+            diagnostics={
+                "expected_node": start_node,
+                "matched_nodes": list(entry_detection.matched_nodes),
+                "node_scores": entry_detection.to_public_dict()["node_scores"],
+            },
+            frame=entry_frame,
+        )
+
+    # 6. 逐边顺序执行（绝不重发、不切备选边、不重规划）
+    for edge_idx, compiled_edge in enumerate(compiled_edges):
+        edge = compiled_edge.edge
+        is_irrev = _is_edge_irreversible(edge, control_map)
+
+        if _is_stop_triggered(stop_event, expected_stop_gen, stop_generation_getter):
+            return _make_failure(
+                status="cancelled",
+                error_code="CANCELLED",
+                message=f"Map run cancelled before edge {edge.edge_id!r}",
+                failure_phase="edge_entry",
+                failed_edge_index=edge_idx,
+                failed_edge_id=edge.edge_id,
+            )
+
+        if deadline - clock() <= _CLEANUP_RESERVE_S + _DEADLINE_EPSILON_S:
+            return _make_failure(
+                status="timeout",
+                error_code="SEQUENCE_TIMEOUT",
+                message=(
+                    f"Map run exceeded time budget ({effective_max_duration:.2f}s) "
+                    f"before edge {edge.edge_id!r}"
+                ),
+                failure_phase="edge_entry",
+                failed_edge_index=edge_idx,
+                failed_edge_id=edge.edge_id,
+            )
+
+        # 每边入口帧尺寸检查（第 0 条边已由 f0 检查过）
+        pre_edge_frame: CapturedFrame
+        pre_edge_bgr: np.ndarray
+        if edge_idx == 0:
+            pre_edge_frame = entry_frame
+            pre_edge_bgr = entry_bgr
+        else:
+            try:
+                pre_edge_frame = capture.get_latest_frame_meta()
+                pre_edge_bgr = frame_to_bgr_array(pre_edge_frame.frame)
+            except Exception as exc:
+                return _make_failure(
+                    status="error",
+                    error_code="CAPTURE_ERROR",
+                    message=f"Failed to capture frame at entry of edge {edge.edge_id!r}: {exc}",
+                    failure_phase="edge_entry",
+                    failed_edge_index=edge_idx,
+                    failed_edge_id=edge.edge_id,
+                )
+            last_frame = pre_edge_frame
+            pre_res = (int(pre_edge_bgr.shape[1]), int(pre_edge_bgr.shape[0]))
+            if pre_res != expected_resolution:
+                return _make_failure(
+                    status="error",
+                    error_code=MapErrorCode.RESOLUTION_CHANGED.value,
+                    message=(
+                        f"Frame resolution changed to {pre_res[0]}x{pre_res[1]} "
+                        f"before edge {edge.edge_id!r} (expected "
+                        f"{expected_resolution[0]}x{expected_resolution[1]})"
+                    ),
+                    failure_phase="edge_entry",
+                    failed_edge_index=edge_idx,
+                    failed_edge_id=edge.edge_id,
+                    diagnostics={
+                        "expected_resolution": list(expected_resolution),
+                        "actual_resolution": list(pre_res),
+                    },
+                    frame=pre_edge_frame,
+                )
+
+        # 不可逆末边执行前：同一张新鲜帧核对 from_node 与目标点击锚点
+        if is_irrev:
+            irrev_frame = pre_edge_frame
+            irrev_bgr = pre_edge_bgr
+            if clock() - irrev_frame.captured_monotonic > valid_max_frame_age:
+                try:
+                    irrev_frame = capture.get_latest_frame_meta()
+                    irrev_bgr = frame_to_bgr_array(irrev_frame.frame)
+                except Exception as exc:
+                    return _make_failure(
+                        status="error",
+                        error_code="CAPTURE_ERROR",
+                        message=(
+                            f"Failed to capture fresh frame for irreversible edge "
+                            f"{edge.edge_id!r}: {exc}"
+                        ),
+                        failure_phase="gate",
+                        failed_edge_index=edge_idx,
+                        failed_edge_id=edge.edge_id,
+                        blocked_edges=[edge.edge_id],
+                        safe_prefix_edges=planned_edges[:edge_idx],
+                    )
+                last_frame = irrev_frame
+                irrev_res = (int(irrev_bgr.shape[1]), int(irrev_bgr.shape[0]))
+                if irrev_res != expected_resolution:
+                    return _make_failure(
+                        status="error",
+                        error_code=MapErrorCode.RESOLUTION_CHANGED.value,
+                        message=(
+                            f"Frame resolution changed to {irrev_res[0]}x{irrev_res[1]} "
+                            f"before irreversible edge {edge.edge_id!r}"
+                        ),
+                        failure_phase="gate",
+                        failed_edge_index=edge_idx,
+                        failed_edge_id=edge.edge_id,
+                        diagnostics={
+                            "expected_resolution": list(expected_resolution),
+                            "actual_resolution": list(irrev_res),
+                        },
+                        frame=irrev_frame,
+                    )
+            irrev_age = clock() - irrev_frame.captured_monotonic
+            if irrev_age > valid_max_frame_age:
+                return _make_failure(
+                    status="error",
+                    error_code=MapErrorCode.STALE_MATCH_FRAME.value,
+                    message=(
+                        f"Frame age {irrev_age:.3f}s exceeds limit "
+                        f"{valid_max_frame_age:.3f}s before irreversible edge {edge.edge_id!r}"
+                    ),
+                    failure_phase="gate",
+                    failed_edge_index=edge_idx,
+                    failed_edge_id=edge.edge_id,
+                    diagnostics={
+                        "frame_age_s": round(irrev_age, 4),
+                        "max_frame_age_s": valid_max_frame_age,
+                    },
+                    frame=irrev_frame,
+                )
+
+            irrev_detection = detect_current_node(irrev_bgr, snapshot)
+            irrev_from_eval = irrev_detection.evaluations[edge.from_node]
+            if (
+                not irrev_from_eval.matched
+                or irrev_detection.status != "matched"
+                or irrev_detection.node_id != edge.from_node
+            ):
+                return _make_failure(
+                    status="blocked",
+                    error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                    message=(
+                        f"Irreversible edge {edge.edge_id!r} pre-dispatch check failed: "
+                        f"from_node {edge.from_node!r} not uniquely matched "
+                        f"(matched_nodes={list(irrev_detection.matched_nodes)})"
+                    ),
+                    failure_phase="gate",
+                    failed_edge_index=edge_idx,
+                    failed_edge_id=edge.edge_id,
+                    blocked_edges=[edge.edge_id],
+                    safe_prefix_edges=planned_edges[:edge_idx],
+                    diagnostics={
+                        "reason": "from_node_not_uniquely_matched",
+                        "expected_node": edge.from_node,
+                        "matched_nodes": list(irrev_detection.matched_nodes),
+                        "target_anchor_scores": _anchor_scores_summary(irrev_from_eval),
+                    },
+                    frame=irrev_frame,
+                )
+
+            click_step = compiled_edge.steps[0]
+            assert click_step.loaded_template is not None
+            target_match = match_template(
+                irrev_bgr,
+                click_step.loaded_template.image_bgr,
+                search_region=click_step.params["search_region"],
+                threshold=click_step.params["threshold"],
+                ambiguity_margin=click_step.params["ambiguity_margin"],
+            )
+            if target_match.status != "found" or target_match.center_pixel is None:
+                return _make_failure(
+                    status="blocked",
+                    error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                    message=(
+                        f"Irreversible edge {edge.edge_id!r} pre-dispatch check failed: "
+                        f"target anchor {click_step.params['template_id']!r} status="
+                        f"{target_match.status!r} (score={target_match.score:.4f})"
+                    ),
+                    failure_phase="gate",
+                    failed_edge_index=edge_idx,
+                    failed_edge_id=edge.edge_id,
+                    blocked_edges=[edge.edge_id],
+                    safe_prefix_edges=planned_edges[:edge_idx],
+                    diagnostics={
+                        "reason": "target_anchor_not_found",
+                        "expected_node": edge.from_node,
+                        "anchor_id": click_step.params["template_id"],
+                        "match_status": target_match.status,
+                        "score": round(target_match.score, 5),
+                        "second_best_score": (
+                            round(target_match.second_best_score, 5)
+                            if target_match.second_best_score is not None
+                            else None
+                        ),
+                    },
+                    frame=irrev_frame,
+                )
+
+            target_px = target_match.center_pixel[0] + click_step.params["offset_px_x"]
+            target_py = target_match.center_pixel[1] + click_step.params["offset_px_y"]
+            if (
+                target_px < 0
+                or target_px >= target_match.frame_width
+                or target_py < 0
+                or target_py >= target_match.frame_height
+            ):
+                return _make_failure(
+                    status="blocked",
+                    error_code=MapErrorCode.IRREVERSIBLE_GATE_BLOCKED.value,
+                    message=(
+                        f"Irreversible edge {edge.edge_id!r} click target "
+                        f"({target_px}, {target_py}) falls outside frame "
+                        f"{target_match.frame_width}x{target_match.frame_height}"
+                    ),
+                    failure_phase="gate",
+                    failed_edge_index=edge_idx,
+                    failed_edge_id=edge.edge_id,
+                    blocked_edges=[edge.edge_id],
+                    safe_prefix_edges=planned_edges[:edge_idx],
+                    diagnostics={
+                        "reason": "target_offset_out_of_bounds",
+                        "target_pixel": [target_px, target_py],
+                    },
+                    frame=irrev_frame,
+                )
+
+        cmds_before_edge = guarded_transport.business_commands_sent
+        guarded_capture.clear_abort()
+        guarded_transport.clear_edge_state()
+
+        edge_outcome: SequenceOutcome = execute_sequence(
+            list(compiled_edge.steps),
+            capture=guarded_capture,
+            transport=guarded_transport,
+            command_timeout_s=valid_cmd_timeout,
+            max_duration_s=effective_max_duration,
+            expected_resolution=expected_resolution,
+            max_frame_age_s=valid_max_frame_age,
+            stop_event=stop_event,
+            release_all_fn=release_all_fn,
+            clock=clock,
+            sleep_fn=sleep_fn,
+            started_monotonic=t_queued,
+        )
+
+        cmds_in_edge = guarded_transport.business_commands_sent - cmds_before_edge
+        if edge_outcome.last_frame is not None:
+            last_frame = edge_outcome.last_frame
+        elif guarded_capture.last_valid_frame is not None:
+            last_frame = guarded_capture.last_valid_frame
+
+        if not edge_outcome.ok:
+            completed_steps += edge_outcome.completed_steps
+            completed_hid_in_edge = count_validated_steps_budget(
+                compiled_edge.steps[: edge_outcome.completed_steps]
+            )[1]
+            cmds_in_failed_step = max(0, cmds_in_edge - completed_hid_in_edge)
+            failed_step_may_effect = bool(
+                edge_outcome.may_have_taken_effect or cmds_in_failed_step > 0
+            )
+
+            fail_status: Literal["error", "timeout", "cancelled", "verify_failed"]
+            fail_code: str
+            fail_msg: str
+            fail_diag: dict[str, Any] = {}
+            fail_frame = edge_outcome.last_frame
+
+            if guarded_transport.abort_reason is not None:
+                fail_code = guarded_transport.abort_reason
+                fail_msg = guarded_transport.abort_message or (
+                    edge_outcome.message or "Edge aborted before HID dispatch"
+                )
+                fail_diag.update(guarded_transport.abort_diagnostics)
+                if guarded_transport.abort_frame is not None:
+                    fail_frame = guarded_transport.abort_frame
+                if fail_code == "CANCELLED":
+                    fail_status = "cancelled"
+                elif fail_code == "SEQUENCE_TIMEOUT":
+                    fail_status = "timeout"
+                else:
+                    fail_status = "error"
+            elif guarded_capture.abort_reason is not None:
+                fail_code = guarded_capture.abort_reason
+                fail_msg = guarded_capture.abort_message or (
+                    edge_outcome.message or "Edge aborted during capture check"
+                )
+                fail_diag.update(guarded_capture.abort_diagnostics)
+                if guarded_capture.abort_frame is not None:
+                    fail_frame = guarded_capture.abort_frame
+                fail_status = "cancelled" if fail_code == "CANCELLED" else "error"
+            elif edge_outcome.error_code == MapErrorCode.RESOLUTION_MISMATCH.value:
+                # 入口检查已通过，之后出现尺寸不一致统一上报 RESOLUTION_CHANGED
+                fail_code = MapErrorCode.RESOLUTION_CHANGED.value
+                fail_status = "error"
+                fail_msg = edge_outcome.message or "Capture resolution changed during edge"
+            else:
+                fail_code = edge_outcome.error_code or "SEQUENCE_ERROR"
+                fail_status = (
+                    edge_outcome.status
+                    if edge_outcome.status != "completed"
+                    else "error"
+                )
+                fail_msg = edge_outcome.message or f"Edge {edge.edge_id!r} failed"
+
+            edge_results.append(
+                {
+                    "edge_index": edge_idx,
+                    "edge_id": edge.edge_id,
+                    "from_node": edge.from_node,
+                    "to_node": edge.to_node,
+                    "irreversible": is_irrev,
+                    "ok": False,
+                    "error_code": fail_code,
+                    "completed_steps": edge_outcome.completed_steps,
+                    "total_steps": edge_outcome.total_steps,
+                    "business_commands_sent": cmds_in_edge,
+                    "step_results": edge_outcome.step_results,
+                }
+            )
+            return _make_failure(
+                status=fail_status,
+                error_code=fail_code,
+                message=fail_msg,
+                failure_phase="edge_steps",
+                failed_edge_index=edge_idx,
+                failed_edge_id=edge.edge_id,
+                failed_step_index=edge_outcome.failed_step_index,
+                failed_step_may_have_taken_effect=failed_step_may_effect,
+                release_all_attempted=edge_outcome.release_all_attempted,
+                release_all_succeeded=edge_outcome.release_all_succeeded,
+                diagnostics=fail_diag,
+                frame=fail_frame,
+            )
+
+        # 边动作步全部成功，进入边后节点状态等待
+        completed_steps += edge_outcome.completed_steps
+        post_baseline_frame = guarded_transport.last_post_cmd_frame
+        if post_baseline_frame is not None:
+            baseline_seq = (post_baseline_frame.session_gen, post_baseline_frame.grab_seq)
+        else:
+            baseline_seq = (pre_edge_frame.session_gen, pre_edge_frame.grab_seq)
+
+        wait_res = wait_for_node_state(
+            capture,
+            snapshot,
+            control_map.nodes[edge.to_node],
+            expected_resolution=expected_resolution,
+            max_frame_age_s=valid_max_frame_age,
+            baseline_seq=baseline_seq,
+            post_check=edge.post_check,
+            deadline_monotonic=deadline - _CLEANUP_RESERVE_S,
+            stop_event=stop_event,
+            stop_generation=expected_stop_gen,
+            stop_generation_getter=stop_generation_getter,
+            clock=clock,
+            sleep_fn=sleep_fn,
+        )
+        if wait_res.last_frame is not None:
+            last_frame = wait_res.last_frame
+
+        if not wait_res.ok:
+            wait_status_map: dict[
+                str, Literal["error", "timeout", "cancelled", "verify_failed"]
+            ] = {
+                "cancelled": "cancelled",
+                "timeout": "verify_failed",
+                "error": "error",
+            }
+            edge_dispatched_hid = cmds_in_edge > 0
+            edge_results.append(
+                {
+                    "edge_index": edge_idx,
+                    "edge_id": edge.edge_id,
+                    "from_node": edge.from_node,
+                    "to_node": edge.to_node,
+                    "irreversible": is_irrev,
+                    "ok": False,
+                    "error_code": wait_res.error_code
+                    or MapErrorCode.NODE_TRANSITION_FAILED.value,
+                    "completed_steps": edge_outcome.completed_steps,
+                    "total_steps": edge_outcome.total_steps,
+                    "business_commands_sent": cmds_in_edge,
+                    "step_results": edge_outcome.step_results,
+                    "post_check": wait_res.to_public_dict(),
+                }
+            )
+            return _make_failure(
+                status=wait_status_map.get(wait_res.status, "verify_failed"),
+                error_code=wait_res.error_code
+                or MapErrorCode.NODE_TRANSITION_FAILED.value,
+                message=wait_res.detail,
+                failure_phase="post_edge_node_check",
+                failed_edge_index=edge_idx,
+                failed_edge_id=edge.edge_id,
+                failed_step_index=None,
+                failed_step_may_have_taken_effect=edge_dispatched_hid,
+                extra_may_have_taken_effect=edge_dispatched_hid,
+                diagnostics=wait_res.diagnostics,
+                frame=wait_res.last_frame,
+            )
+
+        completed_edges += 1
+        final_node = edge.to_node
+        edge_results.append(
+            {
+                "edge_index": edge_idx,
+                "edge_id": edge.edge_id,
+                "from_node": edge.from_node,
+                "to_node": edge.to_node,
+                "irreversible": is_irrev,
+                "ok": True,
+                "completed_steps": edge_outcome.completed_steps,
+                "total_steps": edge_outcome.total_steps,
+                "business_commands_sent": cmds_in_edge,
+                "step_results": edge_outcome.step_results,
+                "post_check": wait_res.to_public_dict(),
+            }
+        )
+
+    return MapRunOutcome(
+        ok=True,
+        status="completed",
+        run_id=run_id,
+        map_id=control_map.map_id,
+        planned_edges=planned_edges,
+        completed_edges=completed_edges,
+        total_edges=total_edges,
+        completed_steps=completed_steps,
+        total_steps=total_steps,
+        elapsed_ms=(clock() - t_queued) * 1000.0,
+        start_node=start_node,
+        final_node=final_node,
+        edge_results=edge_results,
+        business_commands_sent=guarded_transport.business_commands_sent,
+        may_have_taken_effect=False,
+        last_frame=last_frame,
+    )
