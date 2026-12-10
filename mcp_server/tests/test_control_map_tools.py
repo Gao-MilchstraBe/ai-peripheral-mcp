@@ -19,8 +19,9 @@ import numpy as np
 import pytest
 
 from ai_peripheral_mcp.capture.base import CapturedFrame, CaptureStatus, ScreenCapture
+from ai_peripheral_mcp.capture.mock_cap import MockCapture
 from ai_peripheral_mcp.config import DEFAULT_MAPS_DIR, ENV_MAPS_DIR, Settings, load_settings
-from ai_peripheral_mcp.control_map import MapStore
+from ai_peripheral_mcp.control_map import MapStore, parse_map_draft
 from ai_peripheral_mcp.protocol import TransportResponse, region_to_pixel_box
 from ai_peripheral_mcp.server import (
     CORE_TOOL_NAMES,
@@ -370,22 +371,53 @@ def test_tool_discovery_count_order_and_existing_13_unchanged(tmp_path: Path) ->
             assert names[:13] == expected_13_order
 
             by_name = {t.name: t for t in tools}
-            # 抽检原有 13 个工具输入参数键集合与关键描述保持不变
-            assert set(by_name["screenshot"].input_schema["properties"]) == {"region"}
+            # 冻结原有 13 个工具的输入参数键集合（发现顺序已在上方断言）
+            expected_13_props = {
+                "screenshot": {"region"},
+                "mouse_move": {"x", "y"},
+                "mouse_click": {"x", "y", "button", "clicks"},
+                "mouse_drag": {"x1", "y1", "x2", "y2", "button"},
+                "mouse_scroll": {"x", "y", "delta"},
+                "type_text": {"text"},
+                "key_press": {"keys"},
+                "device_status": set(),
+                "release_all": set(),
+                "capture_template": {"template_id", "region", "overwrite"},
+                "locate_template": {
+                    "template_id",
+                    "search_region",
+                    "threshold",
+                    "ambiguity_margin",
+                },
+                "wait_for_condition": {
+                    "mode",
+                    "region",
+                    "search_region",
+                    "template_id",
+                    "timeout_ms",
+                    "poll_ms",
+                    "settle_delay_ms",
+                    "threshold",
+                    "ambiguity_margin",
+                    "pixel_diff_threshold",
+                    "min_changed_ratio",
+                    "max_changed_ratio",
+                    "stable_frames",
+                    "stable_ms",
+                    "require_initial_change",
+                    "include_screenshot_on_failure",
+                },
+                "run_sequence": {
+                    "steps",
+                    "max_duration_s",
+                    "expected_resolution",
+                    "max_frame_age_s",
+                    "include_screenshot_on_failure",
+                },
+            }
+            for tool_name, expected_props in expected_13_props.items():
+                assert set(by_name[tool_name].input_schema["properties"]) == expected_props
             assert "output=" in (by_name["screenshot"].description or "")
-            assert set(by_name["mouse_click"].input_schema["properties"]) == {
-                "x",
-                "y",
-                "button",
-                "clicks",
-            }
-            assert set(by_name["run_sequence"].input_schema["properties"]) == {
-                "steps",
-                "max_duration_s",
-                "expected_resolution",
-                "max_frame_age_s",
-                "include_screenshot_on_failure",
-            }
             assert set(by_name["map_list"].input_schema["properties"]) == {
                 "include_invalid"
             }
@@ -1415,3 +1447,245 @@ def test_map_run_mid_execution_cancel_and_no_screenshot_option(tmp_path: Path) -
             assert _business_cmds(tx) == []
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 11. PERIPHERAL_MAX_MAP_EDGES 语义：限制单次 map_run 路径，不限制图资产总边数
+# ---------------------------------------------------------------------------
+
+
+def test_max_map_edges_limits_run_path_not_asset_graph(tmp_path: Path) -> None:
+    """设计 §5.4/§9.1：max_map_edges 是单次 run 的显式路径上限，不是图的资产上限。
+
+    图中可以有多条分支边供不同路径选择；MapStore 的资产 Schema 上限仍是
+    MAX_MAP_EDGES=128。这里同时冻结 map_save 可保存 3 条边、map_get 完整性通过、
+    但 2 条边的执行路径在配置 max_map_edges=1 时被 0 HID 拒绝。
+    """
+    maps_root = tmp_path / "maps"
+    patches = _build_patches()
+    cap = E2ECapture(_render_scene(patches, list(_ANCHOR_REGIONS)))
+    tx = HookedMockTransport()
+    tx.connect()
+    server = create_server(
+        Settings(
+            maps_dir=maps_root,
+            templates_dir=tmp_path / "tpls",
+            log_file=tmp_path / "max_edges.log",
+            max_map_edges=1,
+        ),
+        capture=cap,
+        transport=tx,
+    )
+
+    async def _run() -> None:
+        async with Client(server) as client:
+            saved = (
+                await client.call_tool("map_save", _standard_save_args("branch_graph_v1"))
+            ).structured_content
+            assert saved["ok"] is True
+            assert saved["edge_count"] == 3
+
+            got = (
+                await client.call_tool("map_get", {"map_id": "branch_graph_v1"})
+            ).structured_content
+            assert got["ok"] is True
+            assert got["integrity"]["ok"] is True
+            assert set(got["map"]["edges"]) == {
+                "fill_and_open_confirm",
+                "cancel_confirm",
+                "submit_order",
+            }
+
+            tx.sent_frames.clear()
+            too_long = await client.call_tool(
+                "map_run",
+                {
+                    "map_id": "branch_graph_v1",
+                    "edges": ["fill_and_open_confirm", "cancel_confirm"],
+                    "params": {"order_code": "ORD-LIMIT-1"},
+                },
+            )
+            data = too_long.structured_content
+            assert data["ok"] is False
+            assert data["status"] == "error"
+            assert data["error_code"] == "INVALID_ARG"
+            assert data["failure_phase"] == "precheck"
+            assert data["business_commands_sent"] == 0
+            assert data["may_have_taken_effect"] is False
+            assert _business_cmds(tx) == []
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 12. 非领域异常必须落在地图工具错误边界内，不能变成框架 ToolError
+# ---------------------------------------------------------------------------
+
+
+def test_map_tools_wrap_non_domain_load_save_and_execute_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ai_peripheral_mcp.server as server_mod
+
+    maps_root = tmp_path / "maps"
+    patches = _build_patches()
+    cap = E2ECapture(_render_scene(patches, list(_ANCHOR_REGIONS)))
+    tx = HookedMockTransport()
+    tx.connect()
+    server = create_server(
+        Settings(
+            maps_dir=maps_root,
+            templates_dir=tmp_path / "tpls",
+            log_file=tmp_path / "internal_errors.log",
+        ),
+        capture=cap,
+        transport=tx,
+    )
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("boom-secret-SECRET_INTERNAL_999")
+
+    async def _run() -> None:
+        async with Client(server) as client:
+            saved = (
+                await client.call_tool("map_save", _standard_save_args("internal_v1"))
+            ).structured_content
+            assert saved["ok"] is True
+
+            # map_get：快照加载的非领域异常 -> 结构化 INTERNAL_ERROR
+            with monkeypatch.context() as m:
+                m.setattr(MapStore, "load_snapshot", _boom)
+                get_res = await client.call_tool(
+                    "map_get", {"map_id": "internal_v1", "check_integrity": True}
+                )
+            get_data = get_res.structured_content
+            assert get_data["ok"] is False
+            assert get_data["error_code"] == "INTERNAL_ERROR"
+            assert "boom-secret" not in get_data["message"]
+
+            # map_save：保存过程的非领域异常 -> 结构化 INTERNAL_ERROR
+            with monkeypatch.context() as m:
+                m.setattr(MapStore, "save_new", _boom)
+                save_res = await client.call_tool(
+                    "map_save", _standard_save_args("internal_v2")
+                )
+            save_data = save_res.structured_content
+            assert save_data["ok"] is False
+            assert save_data["error_code"] == "INTERNAL_ERROR"
+            assert "boom-secret" not in save_data["message"]
+
+            # map_run：加载阶段的非领域异常 -> precheck、0 HID、非保守生效
+            with monkeypatch.context() as m:
+                m.setattr(MapStore, "load_snapshot", _boom)
+                load_run = await client.call_tool(
+                    "map_run",
+                    {
+                        "map_id": "internal_v1",
+                        "edges": ["fill_and_open_confirm"],
+                        "params": {"order_code": "ORD-INTERNAL"},
+                    },
+                )
+            load_data = load_run.structured_content
+            assert load_data["ok"] is False
+            assert load_data["error_code"] == "INTERNAL_ERROR"
+            assert load_data["failure_phase"] == "precheck"
+            assert load_data["may_have_taken_effect"] is False
+            assert load_data["business_commands_sent"] == 0
+            assert "boom-secret" not in load_data["message"]
+
+            # map_run：执行器抛非领域异常 -> 无法证明 0 HID，保守标记可能生效
+            with monkeypatch.context() as m:
+                m.setattr(server_mod, "execute_map_run", _boom)
+                exec_run = await client.call_tool(
+                    "map_run",
+                    {
+                        "map_id": "internal_v1",
+                        "edges": ["fill_and_open_confirm"],
+                        "params": {"order_code": "ORD-INTERNAL"},
+                    },
+                )
+            exec_data = exec_run.structured_content
+            assert exec_data["ok"] is False
+            assert exec_data["error_code"] == "INTERNAL_ERROR"
+            assert exec_data["failure_phase"] == "execute"
+            assert exec_data["may_have_taken_effect"] is True
+            assert exec_data["diagnostics"]["effect_state_unknown"] is True
+            assert "boom-secret" not in exec_data["message"]
+
+    asyncio.run(_run())
+
+    log_text = (tmp_path / "internal_errors.log").read_text(encoding="utf-8")
+    assert "boom-secret-SECRET_INTERNAL_999" not in log_text
+
+
+def test_map_run_wraps_owned_mock_readiness_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ai_peripheral_mcp.server as server_mod
+
+    class _FailingReadyCapture(MockCapture):
+        """lifespan 首次 start 成功，随后 status 始终为未就绪，第二次 start 抛错。"""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.start_calls = 0
+
+        def start(self) -> None:
+            self.start_calls += 1
+            if self.start_calls > 1:
+                raise RuntimeError("readiness-secret-SECRET_READY_888")
+            super().start()
+
+        def status(self) -> CaptureStatus:
+            st = super().status()
+            return CaptureStatus(
+                ready=False,
+                backend=st.backend,
+                frame_width=st.frame_width,
+                frame_height=st.frame_height,
+                detail="forced-not-ready",
+            )
+
+    maps_root = tmp_path / "maps"
+    patches = _build_patches()
+    # 先用正常路径落一张地图，避免让待测 readiness 失败影响保存。
+    draft_payload = _standard_save_args("ready_v1")
+    draft_payload.pop("dry_run", None)
+    draft_payload["source_width"] = FRAME_W
+    draft_payload["source_height"] = FRAME_H
+    MapStore(maps_root).save_new(
+        parse_map_draft(draft_payload),
+        patches,
+        capture_frame_size=(FRAME_W, FRAME_H),
+    )
+    monkeypatch.setattr(server_mod, "MockCapture", _FailingReadyCapture)
+    server = create_server(
+        Settings(
+            mode="mock",
+            maps_dir=maps_root,
+            templates_dir=tmp_path / "tpls",
+            log_file=tmp_path / "readiness.log",
+        )
+    )
+
+    async def _run() -> None:
+        async with Client(server) as client:
+            res = await client.call_tool(
+                "map_run",
+                {
+                    "map_id": "ready_v1",
+                    "edges": ["fill_and_open_confirm"],
+                    "params": {"order_code": "ORD-READY"},
+                },
+            )
+            data = res.structured_content
+            assert data["ok"] is False
+            assert data["error_code"] == "INTERNAL_ERROR"
+            assert data["failure_phase"] == "precheck"
+            assert data["business_commands_sent"] == 0
+            assert data["may_have_taken_effect"] is False
+            assert "readiness-secret" not in data["message"]
+
+    asyncio.run(_run())
+    log_text = (tmp_path / "readiness.log").read_text(encoding="utf-8")
+    assert "readiness-secret-SECRET_READY_888" not in log_text

@@ -969,6 +969,9 @@ def create_server(
         resolved_settings.maps_dir,
         explicit_custom=explicit_custom_maps,
     )
+    # MapStore 的 max_edges 是单图资产 Schema 上限（MAX_MAP_EDGES=128）；
+    # PERIPHERAL_MAX_MAP_EDGES 按设计 §5.4 只约束单次 map_run 的显式路径长度，
+    # 由 execute_map_run(max_edges=...) 执行，不限制一张图可包含的分支边总数。
     map_store = MapStore(
         maps_root,
         max_steps_per_edge=resolved_settings.max_sequence_steps,
@@ -991,7 +994,14 @@ def create_server(
     def _sanitize_maps_message(message: str) -> str:
         sanitized = message
         for token in _maps_path_tokens:
-            sanitized = sanitized.replace(token, "<maps_root>")
+            if len(token) < 2 or token in {"/", "\\"}:
+                continue
+            # 只替换精确根或其后跟路径分隔符的根前缀；避免把 /maps_backup
+            # 之类的无关路径误替换为 <maps_root>_backup。
+            pattern = re.compile(
+                r"(?<![\w.\-/\\])" + re.escape(token) + r"(?![\w.\-])"
+            )
+            sanitized = pattern.sub("<maps_root>", sanitized)
         return sanitized
 
     def _map_error(error_code: MapErrorCode | str, message: str) -> dict[str, Any]:
@@ -1051,6 +1061,34 @@ def create_server(
             "diagnostics": {},
             "frame_meta": None,
         }
+
+    def _map_run_unexpected_error(
+        *,
+        map_id: Any,
+        edges: Any,
+        elapsed_ms: float,
+        exc: BaseException,
+    ) -> dict[str, Any]:
+        """未知执行异常采用保守效果标记：无法证明 0 HID 时不声称未生效。"""
+        payload = _map_run_error(
+            "INTERNAL_ERROR",
+            f"Unexpected map run failure ({type(exc).__name__})",
+            map_id=map_id,
+            edges=edges,
+            elapsed_ms=elapsed_ms,
+        )
+        payload.update(
+            {
+                "failure_phase": "execute",
+                "may_have_taken_effect": True,
+                "failed_step_may_have_taken_effect": True,
+                "diagnostics": {
+                    "exception_type": type(exc).__name__,
+                    "effect_state_unknown": True,
+                },
+            }
+        )
+        return payload
 
     # 进程内地图读写锁（与 hid_exec_lock 分段获取、永不嵌套）
     maps_io_lock = threading.Lock()
@@ -1902,6 +1940,11 @@ def create_server(
             return _map_error(exc.code, exc.message)
         except ProtocolError as exc:
             return _map_error(exc.code.value, exc.message)
+        except Exception as exc:
+            return _map_error(
+                "INTERNAL_ERROR",
+                f"Failed to load map ({type(exc).__name__})",
+            )
 
         response: dict[str, Any] = {
             "ok": True,
@@ -1912,19 +1955,23 @@ def create_server(
         }
 
         if detect_current_node:
-            _ensure_owned_mock_ready()
             try:
+                _ensure_owned_mock_ready()
                 frame_meta = active_capture.get_latest_frame_meta()
                 frame_bgr = frame_to_bgr_array(frame_meta.frame)
             except Exception as exc:
                 return _map_error(
                     "CAPTURE_ERROR",
-                    f"Failed to capture frame for current node detection: {exc}",
+                    f"Failed to capture frame for current node detection "
+                    f"({type(exc).__name__})",
                 )
+            captured_age_s = max(0.0, time.monotonic() - frame_meta.captured_monotonic)
             fmeta_dict = {
                 "session_gen": frame_meta.session_gen,
                 "grab_seq": frame_meta.grab_seq,
                 "captured_monotonic": round(frame_meta.captured_monotonic, 6),
+                "frame_age_s": round(captured_age_s, 6),
+                "stale": captured_age_s > DEFAULT_MAX_FRAME_AGE_S,
             }
             actual_w, actual_h = int(frame_bgr.shape[1]), int(frame_bgr.shape[0])
             expected_w, expected_h = (
@@ -1950,6 +1997,11 @@ def create_server(
                     return _map_error(exc.code, exc.message)
                 except ProtocolError as exc:
                     return _map_error(exc.code.value, exc.message)
+                except Exception as exc:
+                    return _map_error(
+                        "INTERNAL_ERROR",
+                        f"Node detection failed ({type(exc).__name__})",
+                    )
                 current_state = detection.to_public_dict()
                 current_state["frame_meta"] = fmeta_dict
                 response["current_state"] = current_state
@@ -2071,7 +2123,7 @@ def create_server(
                 except Exception as exc:
                     return _map_error(
                         "CAPTURE_ERROR",
-                        f"Failed to capture frame for map_save: {exc}",
+                        f"Failed to capture frame for map_save ({type(exc).__name__})",
                     )
                 frame_h, frame_w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
                 frame_size = (frame_w, frame_h)
@@ -2128,6 +2180,11 @@ def create_server(
             return _map_error(exc.code, exc.message)
         except ProtocolError as exc:
             return _map_error(exc.code.value, exc.message)
+        except Exception as exc:
+            return _map_error(
+                "INTERNAL_ERROR",
+                f"Failed to save map ({type(exc).__name__})",
+            )
 
         return {
             "ok": True,
@@ -2197,8 +2254,25 @@ def create_server(
                 edges=edges,
                 elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
             )
+        except Exception as exc:
+            return _map_run_error(
+                "INTERNAL_ERROR",
+                f"Failed to load map ({type(exc).__name__})",
+                map_id=map_id,
+                edges=edges,
+                elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+            )
 
-        _ensure_owned_mock_ready()
+        try:
+            _ensure_owned_mock_ready()
+        except Exception as exc:
+            return _map_run_error(
+                "INTERNAL_ERROR",
+                f"Failed to initialize map run ({type(exc).__name__})",
+                map_id=map_id,
+                edges=edges,
+                elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+            )
 
         cancel_event = threading.Event()
         op_logger = _ensure_operation_logger(explicit_log_file)
@@ -2248,6 +2322,13 @@ def create_server(
                     map_id=map_id,
                     edges=edges,
                     elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+                )
+            except Exception as exc:
+                return _map_run_unexpected_error(
+                    map_id=map_id,
+                    edges=edges,
+                    elapsed_ms=(time.monotonic() - t_queued) * 1000.0,
+                    exc=exc,
                 )
             finally:
                 with control_lock:
