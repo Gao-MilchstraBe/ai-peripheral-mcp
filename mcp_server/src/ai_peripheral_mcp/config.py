@@ -45,6 +45,10 @@ DEFAULT_MAX_SEQUENCE_STEPS = 20
 HARD_MAX_SEQUENCE_STEPS = 100
 DEFAULT_MAX_SEQUENCE_DURATION_S = 20.0
 HARD_MAX_SEQUENCE_DURATION_S = 60.0
+# 控制地图（Phase 2）：受控地图资产根目录与单次 map_run 允许的最大边数。
+DEFAULT_MAPS_DIR = Path("maps")
+DEFAULT_MAX_MAP_EDGES = 5
+HARD_MAX_MAP_EDGES = 10
 
 # 环境变量名常量
 ENV_MODE = "PERIPHERAL_MODE"
@@ -64,6 +68,8 @@ ENV_LOG_FILE = "PERIPHERAL_LOG_FILE"
 ENV_TEMPLATES_DIR = "PERIPHERAL_TEMPLATES_DIR"
 ENV_MAX_SEQUENCE_STEPS = "PERIPHERAL_MAX_SEQUENCE_STEPS"
 ENV_MAX_SEQUENCE_DURATION_S = "PERIPHERAL_MAX_SEQUENCE_DURATION_S"
+ENV_MAPS_DIR = "PERIPHERAL_MAPS_DIR"
+ENV_MAX_MAP_EDGES = "PERIPHERAL_MAX_MAP_EDGES"
 
 _ASCII_UPPER_ALNUM: frozenset[str] = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 
@@ -219,6 +225,9 @@ class Settings:
     templates_dir: Path = DEFAULT_TEMPLATES_DIR
     max_sequence_steps: int = DEFAULT_MAX_SEQUENCE_STEPS
     max_sequence_duration_s: float = DEFAULT_MAX_SEQUENCE_DURATION_S
+    # 控制地图资产根目录（未自定义时与 templates_dir 一样锚定到用户状态目录）
+    maps_dir: Path = DEFAULT_MAPS_DIR
+    max_map_edges: int = DEFAULT_MAX_MAP_EDGES
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, str) or self.mode not in VALID_MODES:
@@ -372,6 +381,22 @@ class Settings:
             self, "max_sequence_duration_s", float(self.max_sequence_duration_s)
         )
 
+        if not isinstance(self.maps_dir, Path):
+            raise ConfigError(
+                f"{ENV_MAPS_DIR} must be a pathlib.Path, got {self.maps_dir!r}"
+            )
+        _validate_dir_path(self.maps_dir, ENV_MAPS_DIR)
+
+        if (
+            not _is_strict_int(self.max_map_edges)
+            or self.max_map_edges < 1
+            or self.max_map_edges > HARD_MAX_MAP_EDGES
+        ):
+            raise ConfigError(
+                f"{ENV_MAX_MAP_EDGES} must be an integer in 1..{HARD_MAX_MAP_EDGES}, "
+                f"got {self.max_map_edges!r}"
+            )
+
 
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     """从环境变量映射（默认 ``os.environ``）加载并校验运行配置。
@@ -400,6 +425,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
       显式设置时先展开 ``~``，绝对路径原样使用，自定义相对路径按进程 ``Path.cwd()`` 解析；
       即使显式设为与哨兵相同的 ``logs/ai_peripheral_mcp.log``，也按工作目录解析（有意区分）。
       本函数只保存该路径值，不在此处创建文件或解析到状态目录。
+    - ``PERIPHERAL_MAPS_DIR``: 控制地图资产根目录，默认相对哨兵 ``maps``，解析规则与
+      ``PERIPHERAL_TEMPLATES_DIR`` 一致（未设置时由服务端锚定到用户状态目录）。
+    - ``PERIPHERAL_MAX_MAP_EDGES``: 单次 ``map_run`` 允许的最大边数 ``1..10``（默认 ``5``）。
 
     约束：
     - ``PERIPHERAL_MODE`` 未设置时默认 ``"mock"``，一旦显式设置则只接受 ``"mock"`` / ``"real"``（空串仍报错）。
@@ -476,6 +504,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     max_sequence_duration_s = _parse_float_env(
         source, ENV_MAX_SEQUENCE_DURATION_S, DEFAULT_MAX_SEQUENCE_DURATION_S
     )
+    parsed_maps_dir = _parse_path_env(source, ENV_MAPS_DIR)
+    maps_dir = DEFAULT_MAPS_DIR if parsed_maps_dir is None else parsed_maps_dir
+    max_map_edges = _parse_int_env(
+        source, ENV_MAX_MAP_EDGES, DEFAULT_MAX_MAP_EDGES
+    )
 
     return Settings(
         mode=mode,
@@ -495,4 +528,6 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         templates_dir=templates_dir,
         max_sequence_steps=max_sequence_steps,
         max_sequence_duration_s=max_sequence_duration_s,
+        maps_dir=maps_dir,
+        max_map_edges=max_map_edges,
     )

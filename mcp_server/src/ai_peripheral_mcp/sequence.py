@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import math
 import threading
@@ -47,7 +47,7 @@ from ai_peripheral_mcp.vision import (
     LoadedTemplate,
     RegionDiffResult,
     TemplateMatchResult,
-    TemplateStore,
+    TemplateProvider,
     VisionResolutionError,
     compute_region_diff,
     match_template,
@@ -226,6 +226,30 @@ def _sleep_interruptibly(
     return False
 
 
+def _step_budget(action: str, params: dict[str, Any]) -> tuple[int, int]:
+    """返回单步展开后的 ``(HID 指令数, ASCII 字符数)``。
+
+    与 ``validate_sequence_steps`` 内部累计使用同一规则；地图跨边预算也复用本函数，
+    避免 Phase 1 与 Phase 2 各写一份计数逻辑。
+    """
+    if action in {"move", "click", "key_press"}:
+        return (1, 0)
+    if action == "scroll":
+        return (2 if "x" in params else 1, 0)
+    if action == "type":
+        chunks = params.get("chunks")
+        text = params.get("text")
+        if not isinstance(chunks, list) or not isinstance(text, str):
+            raise ProtocolError(
+                ErrorCode.INVALID_ARG,
+                "Internal type step budget requires 'text' and 'chunks'",
+            )
+        return (len(chunks), len(text))
+    if action == "locate_and_click":
+        return (1 + (1 if params.get("park_cursor") is not None else 0), 0)
+    return (0, 0)
+
+
 @dataclass(frozen=True)
 class WaitSpec:
     """已校验的等待/验证条件规格。"""
@@ -320,7 +344,7 @@ class WaitResult:
 def parse_wait_spec(
     raw: dict[str, Any],
     *,
-    template_store: TemplateStore | None = None,
+    template_store: TemplateProvider | None = None,
     default_timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
     default_settle_ms: int = 0,
     context: str = "wait_for_condition",
@@ -786,6 +810,19 @@ class ValidatedStep:
     loaded_template: LoadedTemplate | None = None
 
 
+def count_validated_steps_budget(
+    steps: Sequence[ValidatedStep],
+) -> tuple[int, int, int]:
+    """统计已校验步骤的 ``(步数, HID 指令数, ASCII 字符数)``，供地图跨边合计限额。"""
+    total_hid = 0
+    total_chars = 0
+    for step in steps:
+        hid_delta, char_delta = _step_budget(step.action, step.params)
+        total_hid += hid_delta
+        total_chars += char_delta
+    return (len(steps), total_hid, total_chars)
+
+
 @dataclass
 class SequenceOutcome:
     """序列执行结果（成功或结构化失败）。"""
@@ -834,7 +871,7 @@ class SequenceOutcome:
 def validate_sequence_steps(
     steps: Any,
     *,
-    template_store: TemplateStore,
+    template_store: TemplateProvider,
     max_steps: int = DEFAULT_MAX_SEQUENCE_STEPS,
 ) -> list[ValidatedStep]:
     """对整条序列做无副作用预校验（白名单动作、严格坐标、模板预加载与资源上限）。"""
@@ -886,7 +923,6 @@ def validate_sequence_steps(
         if action == "move":
             x, y = _validate_strict_norm_coord(raw_step.get("x"), raw_step.get("y"), ctx)
             clean_params = {"x": x, "y": y}
-            total_hid_cmds += 1
 
         elif action == "click":
             x, y = _validate_strict_norm_coord(raw_step.get("x"), raw_step.get("y"), ctx)
@@ -903,7 +939,6 @@ def validate_sequence_steps(
                     f"{ctx}: clicks must be 1 or 2, got {clicks!r}",
                 )
             clean_params = {"x": x, "y": y, "button": button, "clicks": clicks}
-            total_hid_cmds += 1
 
         elif action == "scroll":
             delta = _validate_int_range(
@@ -923,27 +958,17 @@ def validate_sequence_steps(
             if rx is not None and ry is not None:
                 vx, vy = _validate_strict_norm_coord(rx, ry, ctx)
                 clean_params = {"delta": delta, "x": vx, "y": vy}
-                total_hid_cmds += 2
             else:
                 clean_params = {"delta": delta}
-                total_hid_cmds += 1
 
         elif action == "type":
             raw_text = raw_step.get("text")
             chunks = chunk_ascii_text(raw_text)
-            total_chars += len(raw_text)
-            if total_chars > HARD_MAX_TOTAL_CHARS:
-                raise ProtocolError(
-                    ErrorCode.INVALID_ARG,
-                    f"Total typed ASCII characters {total_chars} exceeds limit {HARD_MAX_TOTAL_CHARS}",
-                )
             clean_params = {"text": raw_text, "chunks": chunks}
-            total_hid_cmds += len(chunks)
 
         elif action == "key_press":
             keys = validate_hotkey(raw_step.get("keys"))  # type: ignore[arg-type]
             clean_params = {"keys": keys}
-            total_hid_cmds += 1
 
         elif action == "sleep":
             ms = _validate_int_range(
@@ -1020,7 +1045,6 @@ def validate_sequence_steps(
                 park_cursor = _validate_strict_norm_coord(
                     park_raw[0], park_raw[1], f"{ctx}.park_cursor"
                 )
-                total_hid_cmds += 1
             park_settle_ms = _validate_int_range(
                 raw_step.get("park_settle_ms", DEFAULT_PARK_SETTLE_MS),
                 "park_settle_ms",
@@ -1040,8 +1064,15 @@ def validate_sequence_steps(
                 "park_cursor": park_cursor,
                 "park_settle_ms": park_settle_ms,
             }
-            total_hid_cmds += 1
 
+        hid_delta, char_delta = _step_budget(action, clean_params)
+        total_hid_cmds += hid_delta
+        total_chars += char_delta
+        if total_chars > HARD_MAX_TOTAL_CHARS:
+            raise ProtocolError(
+                ErrorCode.INVALID_ARG,
+                f"Total typed ASCII characters {total_chars} exceeds limit {HARD_MAX_TOTAL_CHARS}",
+            )
         if total_hid_cmds > HARD_MAX_HID_COMMANDS:
             raise ProtocolError(
                 ErrorCode.INVALID_ARG,

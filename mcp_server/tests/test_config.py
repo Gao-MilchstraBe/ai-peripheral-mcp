@@ -10,7 +10,10 @@ import pytest
 
 from ai_peripheral_mcp.config import (
     DEFAULT_FULL_SCREENSHOT_JPEG_SUBSAMPLING,
+    DEFAULT_MAPS_DIR,
     ENV_FULL_SCREENSHOT_JPEG_SUBSAMPLING,
+    ENV_MAPS_DIR,
+    ENV_MAX_MAP_EDGES,
     JPEG_SUBSAMPLING_TO_PILLOW,
     MAX_RELEASE_ALL_RETRIES,
     VALID_JPEG_SUBSAMPLINGS,
@@ -518,3 +521,80 @@ def test_full_screenshot_jpeg_subsampling_config_and_positional_compat() -> None
             ConfigError, match="PERIPHERAL_FULL_SCREENSHOT_JPEG_SUBSAMPLING"
         ):
             Settings(full_screenshot_jpeg_subsampling=bad_direct)  # type: ignore[arg-type]
+
+
+def test_control_map_settings_defaults_env_and_validation() -> None:
+    """Phase 2：maps_dir/max_map_edges 的默认值、trim、边界与失败路径。"""
+    assert DEFAULT_MAPS_DIR == Path("maps")
+    assert ENV_MAPS_DIR == "PERIPHERAL_MAPS_DIR"
+    assert ENV_MAX_MAP_EDGES == "PERIPHERAL_MAX_MAP_EDGES"
+
+    defaults = Settings()
+    assert defaults.maps_dir == Path("maps")
+    assert defaults.max_map_edges == 5
+
+    overridden = load_settings(
+        {
+            "PERIPHERAL_MAPS_DIR": "  data/control_maps  ",
+            "PERIPHERAL_MAX_MAP_EDGES": " 10 ",
+        }
+    )
+    assert overridden.maps_dir == Path("data/control_maps")
+    assert overridden.max_map_edges == 10
+
+    for blank in ("", "   ", "\t\n"):
+        fallback = load_settings(
+            {
+                "PERIPHERAL_MAPS_DIR": blank,
+                "PERIPHERAL_MAX_MAP_EDGES": blank,
+            }
+        )
+        assert fallback.maps_dir == Path("maps")
+        assert fallback.max_map_edges == 5
+
+    # maps_dir 拒绝裸 "."、空路径与 NUL；绝对路径与相对目录均合法。
+    for bad_dir_env in (".", "bad\x00dir"):
+        with pytest.raises(ConfigError, match="PERIPHERAL_MAPS_DIR"):
+            load_settings({"PERIPHERAL_MAPS_DIR": bad_dir_env})
+    for bad_dir_obj in (Path(""), Path("."), None):
+        with pytest.raises(ConfigError, match="PERIPHERAL_MAPS_DIR"):
+            Settings(maps_dir=bad_dir_obj)  # type: ignore[arg-type]
+    assert Settings(maps_dir=Path("maps")).maps_dir == Path("maps")
+    assert Settings(maps_dir=Path("/tmp/maps")).maps_dir == Path("/tmp/maps")
+
+    # max_map_edges 只接受 1..10 的严格整数
+    for bad_edges_env in ("0", "-1", "11", "5.0", "abc", "5_0", "１０"):
+        with pytest.raises(ConfigError, match="PERIPHERAL_MAX_MAP_EDGES"):
+            load_settings({"PERIPHERAL_MAX_MAP_EDGES": bad_edges_env})
+    for bad_edges_val in (0, -1, 11, True, False, 5.0, "5", None):
+        with pytest.raises(ConfigError, match="PERIPHERAL_MAX_MAP_EDGES"):
+            Settings(max_map_edges=bad_edges_val)  # type: ignore[arg-type]
+
+    # 新字段追加在既有字段之后，保持位置参数兼容。
+    pos_all = Settings(
+        "mock",
+        None,
+        115200,
+        3.0,
+        2,
+        0,
+        1920,
+        1080,
+        "MJPG",
+        1920,
+        80,
+        None,
+        Path("logs/custom.log"),
+        "444",
+        Path("data/custom_templates"),
+        12,
+        30.0,
+        Path("data/custom_maps"),
+        8,
+    )
+    assert pos_all.full_screenshot_jpeg_subsampling == "444"
+    assert pos_all.templates_dir == Path("data/custom_templates")
+    assert pos_all.max_sequence_steps == 12
+    assert pos_all.max_sequence_duration_s == 30.0
+    assert pos_all.maps_dir == Path("data/custom_maps")
+    assert pos_all.max_map_edges == 8
