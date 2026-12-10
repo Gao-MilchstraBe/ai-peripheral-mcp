@@ -8,7 +8,7 @@ Let an AI **see a target machine's screen through a USB video capture card** and
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](./mcp_server/pyproject.toml)
 
-> **Status: v0.1.** The first hardware validation round is complete, strictly limited to a **Linux control machine + Windows target machine**. Unverified items are listed in [Known limitations](#known-limitations); placeholder values are not presented as verified behavior.
+> **Status: v0.1 baseline + Phase 2 control maps (merged to main).** The nine v0.1 tools were validated on a **Linux control machine + Windows target machine**; the 17-tool Phase 2 build and control maps were validated on a **Linux control machine + Arch Linux / KDE Wayland target machine**. Unverified items are listed in [Known limitations](#known-limitations); placeholder values are not presented as verified behavior.
 
 ---
 
@@ -17,7 +17,7 @@ Let an AI **see a target machine's screen through a USB video capture card** and
 - **No software on the target.** The ESP32-S3 enumerates as an ordinary USB keyboard and absolute pointer, so no driver or agent is required. Video goes HDMI/DP → UVC capture card, independent of the target's network or remote-desktop stack.
 - **Absolute coordinates.** The firmware uses a USB HID absolute pointer (`0..32767`); the MCP API exposes normalized `0..1000` coordinates. This avoids target DPI, display scaling, and mouse acceleration curves.
 - **Mock first.** The server defaults to `mock` mode: a synthetic desktop and simulated replies let you exercise the full tool chain without hardware.
-- **AI-native interface.** A FastMCP stdio server exposes nine tools for screenshots, movement, clicks, drags, scrolling, typing, key combinations, status, and emergency release.
+- **AI-native interface.** A FastMCP stdio server exposes 17 tools for screenshots, movement, clicks, drags, scrolling, typing, key combinations, status, and emergency release, plus controlled templates, condition waits, linear micro-macros, and control maps.
 
 ### How it differs from common remote-control setups
 
@@ -43,7 +43,7 @@ flowchart LR
 ```
 
 - **AI / MCP client** decides what to do from screenshots and calls MCP tools.
-- **Python bridge** captures frames, encodes JPEG/PNG, converts coordinates, speaks JSONL over serial, performs best-effort release, and writes logs.
+- **Python bridge** captures frames, encodes JPEG/PNG, converts coordinates, speaks JSONL over serial, stores and executes control maps, performs best-effort release, and writes logs.
 - **ESP32-S3 firmware** parses JSONL, executes absolute mouse / keyboard HID actions, and keeps only the minimal state needed for held buttons and watchdogs.
 
 Protocol, error codes, coordinate semantics, and watchdog behavior are defined in [docs/design-v0.1.md](./docs/design-v0.1.md) (Chinese).
@@ -77,7 +77,7 @@ Protocol, error codes, coordinate semantics, and watchdog behavior are defined i
 ### 0. Prerequisites
 
 - Control machine: Linux (the v0.1 validation environment), Python ≥ 3.11, [uv](https://docs.astral.sh/uv/), PlatformIO Core (`uv tool install platformio`).
-- Target: Windows (the v0.1 validation environment). Prefer **US-QWERTY layout, no active IME, CapsLock off**; use a single display or same-resolution mirroring (no extended desktop).
+- Target: Windows (the v0.1 baseline environment) or Arch Linux / KDE Wayland (the Phase 2 control-map environment). Prefer **US-QWERTY layout, no active IME, CapsLock off**; use a single display or same-resolution mirroring (no extended desktop).
 - Target selection: a machine that can tolerate stray input, stuck keys, and watchdog resets. **Never use a work or production machine.**
 
 ### 1. Run Mock first (no hardware)
@@ -85,7 +85,7 @@ Protocol, error codes, coordinate semantics, and watchdog behavior are defined i
 ```bash
 cd mcp_server
 uv sync --frozen
-uv run pytest -q          # 148 passed
+uv run pytest -q          # 228 passed
 uv run ai-peripheral-mcp  # PERIPHERAL_MODE=mock by default; does not control a real machine
 ```
 
@@ -122,6 +122,7 @@ uv run ai-peripheral-mcp
 - Use the stable `/dev/serial/by-id/...` name, not a drifting `/dev/ttyACM0`.
 - Find the capture index with `v4l2-ctl --list-devices`.
 - Serial permissions: add your user to the distro-specific group (e.g. `uucp` on Arch) or configure a udev ACL.
+- The control-map library defaults to `maps/` under the server directory; set `PERIPHERAL_MAPS_DIR` to a stable absolute path.
 
 ### 4. Configure an MCP client
 
@@ -161,9 +162,11 @@ Only after all four pass should you read [Safety boundaries](#safety-boundaries)
 
 ---
 
-## Tools (9)
+## Tools (17)
 
 All coordinates are normalized **`0..1000`**: `(0,0)` top-left, `(1000,1000)` bottom-right. The server converts to HID absolute coordinates `0..32767`; out-of-range values are clamped.
+
+### Base control and vision (13)
 
 | Tool | Parameters | Behavior |
 | :--- | :--- | :--- |
@@ -176,8 +179,41 @@ All coordinates are normalized **`0..1000`**: `(0,0)` top-left, `(1000,1000)` bo
 | `key_press` | `keys: [..]` (≤6 standard key names, lowercase) | Key combination, e.g. `["ctrl","c"]`, `["meta","r"]`, `["enter"]`. |
 | `device_status` | none | Capture / serial / `usb_mounted` / firmware version / `uptime_ms`. |
 | `release_all` | none | Emergency release of all keys. **Success only means the firmware cleaned up according to the current mount state; it does not prove the target has released.** |
+| `capture_template` | `template_id, region, overwrite=False` | Crop the current raw frame into a reusable controlled template; solid or low-variance regions are rejected. |
+| `locate_template` | `template_id, search_region=None, threshold, ambiguity_margin` | Read-only template match returning `found` / `not_found` / `ambiguous` and normalized coordinates. |
+| `wait_for_condition` | `mode, region, search_region, template_id, timeout_ms, poll_ms, ...` | Local wait for `screen_stable` / `region_changed` / `template_present` / `template_absent` with no model round-trip. |
+| `run_sequence` | `steps, max_duration_s, expected_resolution, max_frame_age_s, include_screenshot_on_failure` | Bounded linear micro-macro; fails fast and never resends automatically. |
 
 Available key names: `alt` `backspace` `capslock` `ctrl` `delete` `down` `end` `enter` `esc` `f1`–`f12` `home` `insert` `left` `meta` `pagedown` `pageup` `printscreen` `right` `shift` `space` `tab` `up`, plus character keys `a`–`z`, `0`–`9`, `-` `=` `[` `]` `\` `;` `'` `,` `.` `/` `` ` ``.
+
+### Control maps (4)
+
+| Tool | Parameters | Behavior |
+| :--- | :--- | :--- |
+| `map_list` | `include_invalid=True` | List the map library; `valid` only means a lightweight structure/anchor-presence check; use `map_get` for full validation. |
+| `map_get` | `map_id, check_integrity=True, detect_current_node=False` | Read a map and its integrity state; `detect_current_node` performs read-only single-frame node detection without taking the HID lock (0 HID). |
+| `map_save` | `map_id, title, anchors, nodes, edges, source_width/height, description, app_name, base_map_id, dry_run=False` | Atomically publish an immutable map; supports `base_map_id` anchor inheritance and single-frame `capture_region` crops; `dry_run=True` writes nothing. |
+| `map_run` | `map_id, edges, params, allow_irreversible, confirm_irreversible_edges, confirm_map_revision, max_duration_s, max_frame_age_s, include_screenshot_on_failure` | Execute an explicit edge sequence with a shared deadline, frame guard, emergency-stop generation, and failure diagnostics; paths containing irreversible edges are rejected statically with 0 HID. |
+
+## Control maps (Phase 2)
+
+Control maps store "screen states + allowed transitions" as reusable assets, so an AI can execute a fixed flow with fewer screenshots and round trips.
+
+- **Assets**: `<PERIPHERAL_MAPS_DIR>/<map_id>/map.json` + `anchors/*.png`; new IDs are immutable, and revisions use `base_map_id` to inherit anchors.
+- **States**: nodes are matched with `all_of` / `none_of` anchors; `none_of` can exclude dialogs and other interference.
+- **Routes**: edges declare `from_node` / `to_node` / `steps` / `post_check`; `map_run` only accepts an explicit edge sequence and does not plan paths.
+- **Safety**: if any edge in the path is irreversible (`edge.irreversible` or an irreversible destination node), the whole path returns `IRREVERSIBLE_GATE_BLOCKED` before dispatch, with 0 HID. Irreversible edges must be a single `locate_and_click` step and cannot carry text params; PR2/PR3 do not execute irreversible edges, and reject the path even with `allow_irreversible=true` plus exact confirmation.
+- **Cost**: a successful run returns structured results without screenshots; failures attach a diagnostic image according to policy.
+- **Performance**: give anchors a `search_region` where possible. Full-frame matching on a complex 1080p map can exceed the default `max_frame_age_s=1.0`, causing timeout diagnosis to return `STALE_MATCH_FRAME` (a safe failure); prefer tighter search regions, or raise that parameter explicitly.
+
+Minimal calls:
+
+```text
+map_get(map_id="demo", check_integrity=True, detect_current_node=True)
+map_run(map_id="demo", edges=["fill_order_code", "open_confirm_dialog"], params={"order_code": "ORD-3001"})
+```
+
+Authoring and acceptance details: [docs/design-control-map-phase2.md](./docs/design-control-map-phase2.md) and [docs/hardware-test-log.md](./docs/hardware-test-log.md).
 
 ---
 
@@ -198,6 +234,11 @@ Available key names: `alt` `backspace` `capslock` `ctrl` `delete` `down` `end` `
 | `PERIPHERAL_FULL_SCREENSHOT_JPEG_QUALITY` | `80` | Full-screen JPEG quality (1..100). |
 | `PERIPHERAL_FULL_SCREENSHOT_JPEG_SUBSAMPLING` | `420` | Full-screen JPEG chroma subsampling (`420` = 4:2:0, `444` = 4:4:4 experiment). No reproducible benefit was measured; default stays `420`. |
 | `PERIPHERAL_MOCK_IMAGE` | none | Optional background image path in Mock mode. |
+| `PERIPHERAL_TEMPLATES_DIR` | `templates` | Controlled template directory (`capture_template` / `locate_template`). |
+| `PERIPHERAL_MAX_SEQUENCE_STEPS` | `20` | Maximum steps per `run_sequence`. |
+| `PERIPHERAL_MAX_SEQUENCE_DURATION_S` | `20.0` | Maximum duration per `run_sequence` (seconds). |
+| `PERIPHERAL_MAPS_DIR` | `maps` | Control-map library root (relative to the server working directory; an absolute path is recommended). |
+| `PERIPHERAL_MAX_MAP_EDGES` | `5` | Maximum edges in one `map_run` path (1..10); does not limit total map edges. |
 | `PERIPHERAL_LOG_FILE` | see below | Log file path. |
 
 Invalid values (e.g. `PERIPHERAL_CAPTURE_FOURCC=abcd`, `PERIPHERAL_FULL_SCREENSHOT_WIDTH=0`, float/boolean strings) fail fast with `ConfigError`.
@@ -217,14 +258,18 @@ Invalid values (e.g. `PERIPHERAL_CAPTURE_FOURCC=abcd`, `PERIPHERAL_FULL_SCREENSH
 3. **Disable target sleep and USB selective suspend.** On the tested Windows target, waking from sleep does not automatically re-enumerate the OTG HID device; a **physical OTG replug** is required (v0.1 does not auto-recover). If `device_status` reports `usb_mounted=false`, stop HID operations immediately.
 4. **`release_all` success ≠ the target is clear.** It only confirms that the firmware cleaned up according to the current mount state and/or sent release reports. After unplugging OTG while the left button is held, Windows keeps the drag capture; a real wireless mouse behaves the same way, so this is **won't fix**. Follow the controlled recovery procedure in [docs/operations.md](./docs/operations.md).
 5. **No Chinese input; use a tight `region` for small text.** `type_text` accepts only printable ASCII (0x20–0x7E). Chinese, full-width symbols, `\n`, and `\t` are rejected without sending any key. Use `key_press(["enter"])` for a newline. Full-screen 10 px text does not meet the acceptance threshold; use `screenshot(region=...)` for lossless crops and double-check.
+6. **Control maps execute reversible edges only.** If any edge in a path is irreversible (the edge or its destination node is marked `irreversible`), the whole path is rejected before the first key press; this version does not execute irreversible actions.
+7. **New map IDs are immutable.** `map_save` never overwrites an existing map; create a new ID with `base_map_id` for revisions and keep the old map.
 
 The full 12 operating notes, controlled recovery flow, and small-text workflow are in [docs/operations.md](./docs/operations.md) (Chinese).
 
 ---
 
-## Validation (v0.1)
+## Validation
 
-> Scope: Linux control machine + Windows target machine; all nine tools in one session. Methods and reproduction commands: [docs/testing.md](./docs/testing.md).
+### v0.1 baseline (Linux control machine + Windows target machine)
+
+> All nine base tools in one session. Methods and reproduction commands: [docs/testing.md](./docs/testing.md).
 
 | Item | Result |
 | :--- | :--- |
@@ -232,8 +277,20 @@ The full 12 operating notes, controlled recovery flow, and small-text workflow a
 | Landing accuracy | 13 calibration points (9 grid + inset corners), pointer tip vs commanded coordinate max **2.2 px** (criterion ≤4 px) |
 | Startup / shutdown release | Logs present; no stuck keys after exit |
 | Capture path | 1920×1080 / MJPG negotiated; no stale frames or hangs |
-| Automated tests | `uv run pytest` **148 passed** (including YUYV comparison tooling tests) |
+| Automated tests | Current main: `uv run pytest` **228 passed** (v0.1 baseline was 148) |
 | Clarity | 2026-12-08 retest with DeepSeek V4.1 Flash: full-screen q80 420 holdout 12 px 18/20, 10 px 12/20 (strict); region 10 px 17/20. Full-screen 10 px still fails; 4:4:4 / YUYV showed no reproducible benefit. |
+
+### Phase 2 control maps (Linux control machine + Arch Linux / KDE Wayland target)
+
+> Hardware acceptance on 2026-12-10, 17 tools, 1920×1080 / MJPG. Raw record: [docs/hardware-test-log.md](./docs/hardware-test-log.md).
+
+| Item | Result |
+| :--- | :--- |
+| Asset save / load (V1) | Five maps saved in sequence (4 → 11 anchors), integrity `full/ok`, all five states identified; `map_save` 0.19–0.20 s |
+| Reversible two-edge path (V2) | Full five-state map **10/10**, median **1847 ms**, 0 B image; lean map 10/10, median 1487 ms |
+| Irreversible gate (V3) | Negative **5/5** `IRREVERSIBLE_GATE_BLOCKED`, 0 HID; **positive irreversible execution not implemented or verified** |
+| Drift / wrong node (V4) | Resolution mismatch 3/3, start-node drift 3/3, wrong node 3/3; with `search_region`, 3/3 `WRONG_NODE_REACHED` at default parameters |
+| Emergency stop / redaction / stuck keys (V5) | Concurrent `release_all` 3/3 `CANCELLED`, no later edges dispatched, 0 sensitive-string occurrences in logs, no stuck keys |
 
 **Reporting rule:** this README does not present placeholders or untested items as verified. Read [Known limitations](#known-limitations) and [docs/operations.md](./docs/operations.md) before integration.
 
@@ -246,8 +303,12 @@ The full 12 operating notes, controlled recovery flow, and small-text workflow a
 | TWDT body 5 s reset | Placeholder; only a bare-RST reference (280–430 ms recovery after reset) | Add a fault-injection hook in v0.2 and measure |
 | "Release stuck" 5 s escalation | Not measured (cannot safely construct the fault) | Same as above |
 | Dual-supply backfeed / residual voltage | No meter; only a visual "no sign of backfeed" observation | Measure current/voltage with a multimeter |
-| Linux target | Not tested in this round | Separate validation round |
+| Linux target | Phase 2 validated control maps on Arch Linux / KDE Wayland; other distributions/desktops untested | Test additional Linux targets as needed |
 | Windows control machine | Serial and DirectShow/MSMF capture paths untested | Test if needed |
+| Irreversible control-map execution | Paths containing an irreversible edge are rejected statically with 0 HID; positive execution is not implemented | Follow-up PR for irreversible execution + strong confirmation |
+| Control-map path planning / overwrite / delete | Explicit edge sequences only; new map IDs are immutable; no `map_delete` / `overwrite` / `target_node` | Evaluate as needed |
+| Cross-resolution control maps | Maps are bound to `source_width × source_height`; template migration is not implemented | Add when needed |
+| Real business applications | Validated only on a five-state static test page, not on a real business system | Test in a disposable environment first |
 | Clarity acceptance | Absolute scores vary with the reading model and page; full-screen 10 px still fails, region can pass; 4:4:4 / YUYV showed no reproducible benefit | Retest with the product's target model on the same seed set |
 | Chinese input | Non-ASCII is rejected | v0.2 input enhancement |
 | Sleep/wake re-enumeration | Requires a physical OTG replug | Evaluate automatic recovery |
@@ -263,11 +324,11 @@ More v0.2 items and non-goals: [docs/roadmap.md](./docs/roadmap.md).
 
 | Control machine \ Target | Windows | Linux | macOS |
 | :--- | :--- | :--- | :--- |
-| **Linux** | ✅ v0.1 tested | ❌ untested | ❌ untested |
+| **Linux** | ✅ v0.1 tested | ✅ Phase 2 tested (Arch / KDE Wayland) | ❌ untested |
 | **Windows** | ❌ untested | ❌ untested | ❌ untested |
 | **macOS** | ❌ untested | ❌ untested | ❌ untested |
 
-"Untested" is not "unsupported"; it means v0.1 lacks evidence. Contributions of additional validation results are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md).
+"Untested" is not "unsupported"; it means there is not enough evidence yet. The Phase 2 Linux-target result covers Arch Linux / KDE Wayland only. Contributions of additional validation results are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ---
 
@@ -280,8 +341,9 @@ More v0.2 items and non-goals: [docs/roadmap.md](./docs/roadmap.md).
 ├── CONTRIBUTING.md / SECURITY.md
 ├── docs/
 │   ├── design-v0.1.md          # protocol, error codes, coordinates, watchdogs, acceptance baseline
-│   ├── hardware-test-log.md    # stage 0–8 hardware records and write-back table
-│   ├── testing.md              # test layers, reproduction commands, v0.1 validation summary
+│   ├── design-control-map-phase2.md # Phase 2 control-map design and acceptance spec
+│   ├── hardware-test-log.md    # stage 0–8 and Phase 2 hardware acceptance records
+│   ├── testing.md              # test layers, reproduction commands, validation summary
 │   ├── operations.md           # 12 operating notes, controlled recovery, small-text workflow
 │   └── roadmap.md              # v0.2 items and non-goals
 ├── firmware/                   # ESP32-S3 N16R8 firmware (PlatformIO)
@@ -290,6 +352,10 @@ More v0.2 items and non-goals: [docs/roadmap.md](./docs/roadmap.md).
 │   └── test/                   # host unit tests and Python↔C++ wire compatibility
 ├── mcp_server/                 # Python MCP server (uv + FastMCP)
 │   ├── src/ai_peripheral_mcp/
+│   │   ├── control_map.py      # control-map schema, asset store, node evaluation, executor
+│   │   ├── sequence.py         # linear micro-macros and step/duration/character budgets
+│   │   ├── vision.py           # template matching, image diff, template codec
+│   │   └── server.py           # FastMCP stdio entry, 17 tools, operation-log middleware
 │   └── tests/
 └── tools/hwtest/               # hardware test scripts (test-only)
 ```
@@ -301,7 +367,7 @@ More v0.2 items and non-goals: [docs/roadmap.md](./docs/roadmap.md).
 ```bash
 cd mcp_server
 uv sync --frozen
-uv run pytest -q                  # 148 passed
+uv run pytest -q                  # 228 passed
 uv run pytest -q tests/test_mock_e2e.py   # single file
 ```
 
